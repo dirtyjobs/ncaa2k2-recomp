@@ -1,0 +1,173 @@
+--- a/src/platform/platform_sdl2.c
++++ b/src/platform/platform_sdl2.c
+@@ -232,6 +232,11 @@
+         case SDL_WINDOWEVENT:
+             if (event.window.event == SDL_WINDOWEVENT_SIZE_CHANGED) {
+                 int w = event.window.data1, h = event.window.data2;
++                /* 0081: use the drawable size so HiDPI scaling matches the
++                 * GL back buffer; the renderer letterboxes 640x480 inside it. */
++                int dw = 0, dh = 0;
++                if (g_window) SDL_GL_GetDrawableSize(g_window, &dw, &dh);
++                if (dw > 0 && dh > 0) { w = dw; h = dh; }
+                 if (w > 0 && h > 0) pvr2_render_resize(w, h);
+             }
+             break;
+@@ -295,6 +300,20 @@
+ 
+         case SDL_KEYDOWN:
+         case SDL_KEYUP: {
++            /* 0081: F11 toggles borderless fullscreen; the renderer letterboxes
++             * the 640x480 image to the largest 4:3 area of the new window. */
++            if (event.type == SDL_KEYDOWN && !event.key.repeat &&
++                event.key.keysym.sym == SDLK_F11) {
++                Uint32 wflags = SDL_GetWindowFlags(g_window);
++                if (wflags & SDL_WINDOW_FULLSCREEN)
++                    SDL_SetWindowFullscreen(g_window, 0);
++                else
++                    SDL_SetWindowFullscreen(g_window, SDL_WINDOW_FULLSCREEN_DESKTOP);
++                int dw = 0, dh = 0;
++                SDL_GL_GetDrawableSize(g_window, &dw, &dh);
++                if (dw > 0 && dh > 0) pvr2_render_resize(dw, dh);
++                break;
++            }
+             MapleController *ctrl = dc_maple_get_controller(hw, 0);
+             if (!ctrl) break;
+             bool pressed = (event.type == SDL_KEYDOWN);
+--- a/src/hal/pvr2_render.c
++++ b/src/hal/pvr2_render.c
+@@ -47,6 +47,35 @@
+ static uint64_t g_fog_sig;
+ static int    g_width = 640;
+ static int    g_height = 480;
++/* 0081: g_width/g_height are the Dreamcast's logical screen size (640x480)
++ * and stay fixed - the PVR vertex shaders divide screen-space coordinates by
++ * them. g_win_* are the actual window/drawable dimensions and g_view_* is the
++ * largest 4:3 rectangle centred in that window (letterboxed on the sides or
++ * top/bottom). */
++static int    g_win_w = 640, g_win_h = 480;
++static int    g_view_x = 0, g_view_y = 0, g_view_w = 640, g_view_h = 480;
++
++static void pvr2_update_viewport(void) {
++    if (g_width <= 0) g_width = 640;
++    if (g_height <= 0) g_height = 480;
++    if (g_win_w <= 0) g_win_w = g_width;
++    if (g_win_h <= 0) g_win_h = g_height;
++    int vw = g_win_w, vh = g_win_h;
++    long long wa = (long long)g_win_w * g_height;
++    long long wb = (long long)g_win_h * g_width;
++    if (wa > wb)
++        vw = (int)(((long long)g_win_h * g_width + g_height / 2) / g_height);
++    else if (wb > wa)
++        vh = (int)(((long long)g_win_w * g_height + g_width / 2) / g_width);
++    if (vw < 1) vw = 1;
++    if (vh < 1) vh = 1;
++    if (vw > g_win_w) vw = g_win_w;
++    if (vh > g_win_h) vh = g_win_h;
++    g_view_w = vw;
++    g_view_h = vh;
++    g_view_x = (g_win_w - vw) / 2;
++    g_view_y = (g_win_h - vh) / 2;
++}
+ 
+ /* Vertex shader: PVR2 screen-space coords → NDC */
+ static const char *vert_shader_src =
+@@ -725,6 +754,9 @@
+ int pvr2_render_init(int width, int height) {
+     g_width = width;
+     g_height = height;
++    g_win_w = width;
++    g_win_h = height;
++    pvr2_update_viewport();
+ 
+     /* Initialize GLEW */
+     glewExperimental = GL_TRUE;
+@@ -867,7 +899,7 @@
+     memset(g_mat_stamp, 0, sizeof(g_mat_stamp));
+ 
+     /* Initial GL state */
+-    glViewport(0, 0, width, height);
++    glViewport(g_view_x, g_view_y, g_view_w, g_view_h);
+     glClearColor(0.0f, 0.0f, 0.1f, 1.0f);
+     glDisable(GL_CULL_FACE);
+     glEnable(GL_BLEND);
+@@ -1019,6 +1051,14 @@
+     glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, width, height, 0,
+                  GL_RGBA, GL_UNSIGNED_BYTE, g_fb_pixels);
+ 
++    /* 0081: letterbox the 4:3 game image in the window; black out the bars. */
++    pvr2_update_viewport();
++    glDisable(GL_SCISSOR_TEST);
++    glViewport(0, 0, g_win_w, g_win_h);
++    glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
++    glClear(GL_COLOR_BUFFER_BIT);
++    glViewport(g_view_x, g_view_y, g_view_w, g_view_h);
++
+     glDisable(GL_DEPTH_TEST);
+     glUseProgram(g_fb_shader);
+     glBindVertexArray(g_fb_vao);
+@@ -1029,21 +1069,24 @@
+ }
+ 
+ int pvr2_screenshot(const char *path) {
+-    unsigned char *px = (unsigned char *)malloc((size_t)g_width * g_height * 3);
++    /* 0081: capture the letterboxed game area, not the whole resized window. */
++    pvr2_update_viewport();
++    int sw = g_view_w, sh = g_view_h;
++    unsigned char *px = (unsigned char *)malloc((size_t)sw * sh * 3);
+     if (!px)
+         return -1;
+     glPixelStorei(GL_PACK_ALIGNMENT, 1);
+-    glReadPixels(0, 0, g_width, g_height, GL_RGB, GL_UNSIGNED_BYTE, px);
++    glReadPixels(g_view_x, g_view_y, sw, sh, GL_RGB, GL_UNSIGNED_BYTE, px);
+ 
+     FILE *f = fopen(path, "wb");
+     if (!f) { free(px); return -1; }
+-    fprintf(f, "P6\n%d %d\n255\n", g_width, g_height);
++    fprintf(f, "P6\n%d %d\n255\n", sw, sh);
+     /* OpenGL hands back the bottom row first; a PPM starts at the top. */
+-    for (int y = g_height - 1; y >= 0; y--)
+-        fwrite(px + (size_t)y * g_width * 3, 1, (size_t)g_width * 3, f);
++    for (int y = sh - 1; y >= 0; y--)
++        fwrite(px + (size_t)y * sw * 3, 1, (size_t)sw * 3, f);
+     fclose(f);
+     free(px);
+-    printf("[PVR2] wrote %s (%dx%d)\n", path, g_width, g_height);
++    printf("[PVR2] wrote %s (%dx%d)\n", path, sw, sh);
+     return 0;
+ }
+ 
+@@ -1487,7 +1530,19 @@
+         memset(g_mat_stamp, 0, sizeof(g_mat_stamp));
+     }
+     glStencilMask(0xFF);
++    /* 0081: clear the whole window black for the letterbox bars, then clear
++     * the centred 4:3 game viewport (and only it) to the usual dark blue. */
++    pvr2_update_viewport();
++    glDisable(GL_SCISSOR_TEST);
++    glViewport(0, 0, g_win_w, g_win_h);
++    glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
++    glClear(GL_COLOR_BUFFER_BIT);
++    glEnable(GL_SCISSOR_TEST);
++    glScissor(g_view_x, g_view_y, g_view_w, g_view_h);
++    glClearColor(0.0f, 0.0f, 0.1f, 1.0f);
+     glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
++    glDisable(GL_SCISSOR_TEST);
++    glViewport(g_view_x, g_view_y, g_view_w, g_view_h);
+     /* 0065: the framebuffer presenter disables GL_DEPTH_TEST and never restores
+      * it, so every frame must re-enable depth testing itself. Without this a
+      * late opaque polygon that relies on the depth test - the pre-game
+@@ -1652,9 +1707,11 @@
+ }
+ 
+ void pvr2_render_resize(int width, int height) {
+-    g_width = width;
+-    g_height = height;
+-    glViewport(0, 0, width, height);
++    /* 0081: this is the window size; keep the logical game resolution fixed
++     * at 640x480 and letterbox it inside the new window. */
++    if (width > 0) g_win_w = width;
++    if (height > 0) g_win_h = height;
++    pvr2_update_viewport();
+ }
+ 
+ #else /* !HAS_OPENGL */

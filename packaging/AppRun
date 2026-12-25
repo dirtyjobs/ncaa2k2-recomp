@@ -28,7 +28,7 @@ if [ -z "$DISC_ARG" ]; then
 NCAA College Football 2K2 recompilation needs your own copy of the game.
 
 Usage:
-  NCAA2K2Recomp-linux-x86_64-v0.1.0.AppImage /path/to/gdi-folder
+  NCAA2K2Recomp-linux-x86_64-*.AppImage /path/to/gdi-folder
 
 Point it at the folder holding your GDI tracks (track01.bin, track03.bin,
 track05.bin and the .gdi), or at the .gdi file itself. The path is remembered

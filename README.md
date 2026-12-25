@@ -15,7 +15,7 @@ BIOS in the loop.
 
 ## Status
 
-**Playable end to end (v0.1.0).** The port boots through the Dreamcast loader, plays the intro
+**Playable end to end (v0.1.1).** The port boots through the Dreamcast loader, plays the intro
 movie, reaches the main menu, team select, coin toss and play calling, and runs full games with
 the 3D field, players, HUD, commentary, PA and stadium audio, controller/keyboard input and VMU
 saving. Testing on this release covered repeated multi-hour games on two machines; the original
@@ -23,7 +23,6 @@ freeze bugs (SH-4 clock wrap and an AICA voice-completion race) are fixed.
 
 ### Known issues
 
-- Fullscreen and window resizing are not supported yet: the game renders at 640x480 in the corner and the rest of the window smears. Play in the default 640x480 window.
 - Online play is untested; there is no modem/netplay support.
 - The port is x86-64 Linux only. There is no Windows/macOS build in this release.
 
@@ -42,8 +41,8 @@ All screenshots are captured from the native port at 640x480.
 Grab the AppImage from the [Releases](../../releases) page:
 
 ```sh
-chmod +x NCAA2K2Recomp-linux-x86_64-v0.1.0.AppImage
-./NCAA2K2Recomp-linux-x86_64-v0.1.0.AppImage /path/to/your/gdi-folder
+chmod +x NCAA2K2Recomp-linux-x86_64-v0.1.1.AppImage
+./NCAA2K2Recomp-linux-x86_64-v0.1.1.AppImage /path/to/your/gdi-folder
 ```
 
 Point it at the folder that contains your own GDI dump (`track01.bin`, `track03.bin`,
@@ -74,6 +73,7 @@ inserted automatically, so press **A** (or **Enter** on the keyboard) to continu
 | L trigger | Q | Left trigger |
 | R trigger | W | Right trigger |
 | Analog stick | — | Left stick |
+| Fullscreen | F11 | — |
 
 Close the game window (or `Ctrl+C` in the terminal) to quit. Controllers are auto-detected via
 SDL2; the first supported controller plugged in is used.
@@ -89,11 +89,12 @@ SDL2; the first supported controller plugged in is used.
 - `1ST_READ.BIN` is the Dreamcast loader; `MAIN.BIN` is the 8 MB SH-4 game image.
 - [dcrecomp](https://github.com/sp00nznet/dcrecomp) translates both SH-4 binaries to C at build
   time and provides the Dreamcast hardware layer (PowerVR2, AICA, GD-ROM, Maple/VMU).
-- The 80 patches in `patches/` are applied to dcrecomp before translation. They fix recompiler
+- The 81 patches in `patches/` are applied to dcrecomp before translation. They fix recompiler
   and HLE behaviour the game depends on: instruction/delay-slot handling, interrupt delivery,
   GD-ROM streaming, AICA register semantics, the SH-4 timer wrap, PVR2 rendering fixes and more.
-  The last two (0079, 0080) fix the two long-standing freezes: the SH-4 microsecond clock wrap at
-  5 h 07 min and the AICA voice-completion race that could deadlock a streaming sound queue.
+  The last three (0079, 0080, 0081) fix the two long-standing freezes (the SH-4 microsecond clock
+  wrap at 5 h 07 min and the AICA voice-completion race that could deadlock a streaming sound
+  queue) and add 4:3 letterbox scaling with F11 fullscreen.
 - `tools/` contains the build pipeline, post-translation fixups, disc helpers and analysis
   scripts. All generated game code and disc data are local and gitignored; nothing derived from
   the game image is published.
@@ -112,7 +113,7 @@ cd ncaa2k2-recomp
 #   disc/MAIN.BIN, disc/1ST_READ.BIN  - from your GDI
 #   export DCRECOMP_GDI_DIR=/path/to/your/gdi-folder
 
-python3 tools/apply_runtime_patches.py          # apply patches/0001..0080 to dcrecomp
+python3 tools/apply_runtime_patches.py          # apply patches/0001..0081 to dcrecomp
 python3 dcrecomp/tools/static_recompile.py disc/MAIN.BIN src/game include/game --base 0x0C010000
 python3 tools/patch_dispatch.py
 python3 tools/patch_rte.py
@@ -145,7 +146,7 @@ To rebuild an AppImage, install `appimagetool` and run
 ```
 assets/            cover art, art crops, icon and screenshots
 dcrecomp/          submodule: SH-4 recompiler + Dreamcast hardware layer
-patches/           dcrecomp patches 0001-0080 (freeze fixes in 0079/0080)
+patches/           dcrecomp patches 0001-0081 (freeze fixes in 0079/0080, scaling in 0081)
 tools/             translation, fixup and disc scripts
 main.c stubs.c     port entry point and unimplemented-call stubs
 packaging/         AppRun, desktop entry, blank VMU image, AppImage helper

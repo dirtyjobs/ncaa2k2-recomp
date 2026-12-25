@@ -83,6 +83,7 @@ PLAIN = [
     "dcrecomp-0078-trans-additive-field.patch",
     "dcrecomp-0079-clock-wrap-and-arm7-debt.patch",
     "dcrecomp-0080-kyonb-release-and-strip-probes.patch",
+    "dcrecomp-0081-letterbox-fullscreen.patch",
 ]
 
 # Applied when the marker is in the tree. Later patches in the set build on
@@ -152,6 +153,7 @@ PRESENT = {
     "dcrecomp-0078-trans-additive-field.patch": ("src/hal/pvr2_render.c", "0078 additive field pass"),
     "dcrecomp-0079-clock-wrap-and-arm7-debt.patch": ("src/platform/platform_sdl2.c", "P451: (counter * 1000000) overflows"),
     "dcrecomp-0080-kyonb-release-and-strip-probes.patch": ("src/hal/dc_hardware.c", "P453: do not touch the KYONB register bit"),
+    "dcrecomp-0081-letterbox-fullscreen.patch": ("src/hal/pvr2_render.c", "0081: g_width/g_height are the Dreamcast's logical screen size"),
     "dcrecomp-0006-write-trap.patch": ("src/recompiler/sh4_cpu.c", "DCRECOMP_WTRAP"),
     "dcrecomp-0008-irq-keep-regs.patch": ("src/recompiler/sh4_cpu.c", "sh4_irq_keep_registers"),
 }
@@ -248,6 +250,8 @@ MARKERS = [
     ("src/platform/platform_sdl2.c", "P451: (counter * 1000000) overflows", "0079 clock wrap split conversion"),
     ("src/hal/dc_hardware.c", "if (dt_us < 0) dt_us = 0;", "0079 arm7 debt clamp"),
     ("src/hal/dc_hardware.c", "P453: do not touch the KYONB register bit", "0080 KYONB kept on release (Family 2 freeze fix)"),
+    ("src/hal/pvr2_render.c", "0081: g_width/g_height are the Dreamcast's logical screen size", "0081 letterboxed 4:3 scaling"),
+    ("src/platform/platform_sdl2.c", "0081: F11 toggles borderless fullscreen", "0081 F11 fullscreen toggle"),
 ]
 
 
