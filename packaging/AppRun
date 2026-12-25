@@ -21,9 +21,25 @@ fi
 if [ -z "$DISC_ARG" ] && [ -f "$WORK/disc_dir" ]; then
     DISC_ARG="$(cat "$WORK/disc_dir")"
 fi
+# Guard against an older launcher saving the internal working disc/ folder as
+# the disc path: without the GDI tracks there it cannot read the game data.
+if [ -n "$DISC_ARG" ] && [ "$DISC_ARG" = "$WORK/disc" ] && \
+   [ ! -f "$WORK/disc/track03.bin" ] && [ ! -f "$WORK/disc/track01.bin" ]; then
+    DISC_ARG=""
+fi
 if [ -z "$DISC_ARG" ]; then
-    if [ -f "$WORK/disc/track03.bin" ] || [ -f "$WORK/disc/1ST_READ.BIN" ]; then
+    if [ -f "$WORK/disc/track03.bin" ] || [ -f "$WORK/disc/track01.bin" ]; then
         DISC_ARG="$WORK/disc"
+    fi
+fi
+if [ -z "$DISC_ARG" ]; then
+    # GUI launch: ask for the folder if a desktop dialog tool is available.
+    if [ -n "${DISPLAY:-}" ] && command -v zenity >/dev/null 2>&1; then
+        DISC_ARG="$(zenity --file-selection --directory \
+            --title="Select the folder with your NCAA 2K2 GDI tracks")" || exit 2
+    elif [ -n "${DISPLAY:-}" ] && command -v kdialog >/dev/null 2>&1; then
+        DISC_ARG="$(kdialog --getexistingdirectory "$HOME" \
+            --title "Select the folder with your NCAA 2K2 GDI tracks")" || exit 2
     fi
 fi
 if [ -z "$DISC_ARG" ]; then
