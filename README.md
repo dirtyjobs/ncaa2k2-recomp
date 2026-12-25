@@ -23,6 +23,7 @@ freeze bugs (SH-4 clock wrap and an AICA voice-completion race) are fixed.
 
 ### Known issues
 
+- Fullscreen and window resizing are not supported yet: the game renders at 640x480 in the corner and the rest of the window smears. Play in the default 640x480 window.
 - Online play is untested; there is no modem/netplay support.
 - The port is x86-64 Linux only. There is no Windows/macOS build in this release.
 
