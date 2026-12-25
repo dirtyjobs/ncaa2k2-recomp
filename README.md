@@ -23,9 +23,6 @@ freeze bugs (SH-4 clock wrap and an AICA voice-completion race) are fixed.
 
 ### Known issues
 
-- **Occasional stadium band/music cut-out during live play.** A few plays in, the game stops its
-  own AICA voices and does not re-key them for a while; sound comes back on its own. Gameplay,
-  commentary and effects keep working. The cause is game-side state that has not been traced yet.
 - Online play is untested; there is no modem/netplay support.
 - The port is x86-64 Linux only. There is no Windows/macOS build in this release.
 
