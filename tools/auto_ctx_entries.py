@@ -21,15 +21,14 @@ import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ENTRIES = os.path.join(ROOT, 'analysis/entries.txt')
-DISC = ('/run/media/bigtrees/My Passport/roms/sega/Sega Dreamcast/'
-        'NCAA College Football 2K2 - Road to the Rose Bowl (USA) (Sega Sports)/(2S)')
+DISC = os.path.join(ROOT, 'disc')
 BIN = os.path.join(ROOT, 'build/ncaa2k2')
 
 RUN_ENV = dict(os.environ, DCRECOMP_GDROM='1', DCRECOMP_SYSCALL='1', DCRECOMP_GDI_DIR=DISC)
 
 PIPELINE = [
     ['python3', 'tools/apply_runtime_patches.py'],
-    ['python3', os.path.expanduser('~/Projects/dcrecomp/tools/static_recompile.py'),
+    ['python3', os.path.join(ROOT, 'dcrecomp', 'tools', 'static_recompile.py'),
      'disc/MAIN.BIN', 'src/game', 'include/game', '--base', '0x0C010000',
      '--entries', 'analysis/entries.txt'],
     ['python3', 'tools/patch_dispatch.py'],
