@@ -1,0 +1,229 @@
+--- a/src/hal/dc_bios.c
++++ b/src/hal/dc_bios.c
+@@ -177,6 +177,17 @@
+ static uint32_t g_gdc_last_id = 0;
+ static uint32_t g_gdc_reported_id = 0xFFFFFFFFu;
+ 
++/* Command code behind each id, so the GetCmdStat answer stays correct after
++ * the driver has queued newer commands. */
++#define GDC_ID_SLOTS 64
++static uint32_t g_gdc_cmd_of_id[GDC_ID_SLOTS];
++static uint32_t g_gdc_last_cmd = 0;   /* command code behind g_gdc_last_id */
++/* Open streaming read (CD_CMD_DMAREAD_STREAM): position and extent. */
++static int      g_stream_open    = 0;
++static uint32_t g_stream_lba     = 0;
++static uint32_t g_stream_end     = 0;
++static uint32_t g_stream_bytes   = 0;
++
+ void sh4_bios_set_gdrom_track(const char *path, uint32_t start_lba) {
+     if (g_track_count >= GDC_MAX_TRACKS) {
+         printf("[BIOS] gdrom: too many tracks, ignoring %s\n", path);
+@@ -269,7 +280,16 @@
+         /* A TOC the game can parse: one data track starting where ours does. */
+         if (param) {
+             uint32_t out = sh4_read32(cpu, param + 4);
+-            if (out) {
++            if (getenv("DCRECOMP_GDROM")) {
++                printf("[BIOS] gdrom: toc param %08X %08X %08X %08X -> out 0x%08X\n",
++                       sh4_read32(cpu, param), sh4_read32(cpu, param + 4),
++                       sh4_read32(cpu, param + 8), sh4_read32(cpu, param + 12),
++                       out);
++            }
++            /* Only write when the destination is really RAM: the block layout
++             * is a guess, and 396 bytes over the image corrupts code. */
++            uint32_t op = out & 0x1FFFFFFF;
++            if (op >= 0x0C000000u && op < 0x0C100000u) {
+                 for (int i = 0; i < 99; i++)
+                     sh4_write32(cpu, out + i * 4, 0xFFFFFFFFu);
+                 sh4_write32(cpu, out + 0, 0x41000000u | g_disc_start_lba);
+@@ -277,6 +297,48 @@
+             }
+         }
+         return 0;
++    case 28: {  /* CD_CMD_DMAREAD_STREAM - param = { lba, count, mode }.
++                 * There is no destination in the block: the drive DMAs into
++                 * whatever buffer the driver set up, and the read runs until
++                 * the count is exhausted or the stream is aborted. Record it
++                 * and complete; the driver polls GetCmdStat for the end. */
++        uint32_t lba   = sh4_read32(cpu, param);
++        uint32_t count = sh4_read32(cpu, param + 4);
++        uint32_t mode  = sh4_read32(cpu, param + 8);
++        g_stream_open  = 1;
++        g_stream_lba   = lba;
++        g_stream_end   = lba + count;
++        g_stream_bytes = 0;
++        printf("[BIOS] gdrom: stream open lba %u (0x%X) x%u mode %u\n", lba, lba, count, mode);
++        return 0;
++    }
++    case 27: {  /* CD_CMD_SEEK: param = { lba }. Repositions the head; the
++                 * stream commands that follow read from here. */
++        uint32_t lba = param ? sh4_read32(cpu, param) : 0;
++        if (g_stream_open) g_stream_lba = lba;
++        printf("[BIOS] gdrom: seek %u (0x%X)\n", lba, lba);
++        return 0;
++    }
++    case 25:    /* CD_CMD_DMA_ABORT */
++        g_stream_open = 0;
++        return 0;
++    case 29:    /* NOP */
++    case 30:    /* REQ_MODE */
++    case 31:    /* SET_MODE */
++    case 33:    /* STOP */
++        if (logged < 24) {
++            logged++;
++            printf("[BIOS] gdrom: cmd %u accepted (no-op)\n", cmd);
++        }
++        return 0;
++    case 34:
++    case 36:
++        /* Media / file-system queries the driver issues between reads. */
++        if (logged < 16) {
++            logged++;
++            printf("[BIOS] gdrom: cmd %u accepted (no-op)\n", cmd);
++        }
++        return 0;
+     default: {
+         /* An unhandled command is where a driver ends up retrying forever, and
+          * the param pointer is usually a structure it wants filled. Show both -
+@@ -311,6 +373,8 @@
+             printf("[BIOS] gdrom ReqCmd cmd=%u param=0x%08X\n", cpu->r[4], cpu->r[5]);
+         }
+         g_gdc_last_id = g_gdc_next_id++;
++        g_gdc_last_cmd = cpu->r[4];
++        g_gdc_cmd_of_id[g_gdc_last_id % GDC_ID_SLOTS] = cpu->r[4];
+         gdc_exec(cpu, cpu->r[4], cpu->r[5]);
+         /* Tell the driver its command finished. It registered a completion
+          * callback and is waiting on the drive's interrupt, so finishing
+@@ -318,27 +382,101 @@
+         dc_gdrom_signal_complete(sh4_get_hardware());
+         return (int)g_gdc_last_id;
+     }
+-    case 1: {   /* GetCmdStat(id, stat[4]).
+-                 * 0 NO_ACTIVE, 1 PROCESSING, 2 COMPLETED, 3 ABORTED. Callers
+-                 * spin while PROCESSING and treat anything but COMPLETED as a
+-                 * failure - returning 0 here made every command look like it
+-                 * had never been queued, so the game retried CMD_INIT forever. */
+-        if (cpu->r[5]) {
++    case 1: {   /* GetCmdStat(id, stat[4]) -> status.
++                 * DCRECOMP_GDROM=1 also dumps the driver's completion fields
++                 * whenever they change, which is how the read path's state
++                 * machine got pinned down. */
++        if (getenv("DCRECOMP_GDROM")) {
++            static uint32_t w_busy, w_done, w_cb, w_cnt;
++            static int w_init = 0;
++            uint32_t busy = sh4_read32(cpu, 0x0C862F44);
++            uint32_t done = sh4_read32(cpu, 0x0C862F98);
++            uint32_t cb   = sh4_read32(cpu, 0x0C862F90);
++            uint32_t cnt  = sh4_read32(cpu, 0x0C863014);
++            if (!w_init || busy != w_busy || done != w_done || cb != w_cb || cnt != w_cnt) {
++                w_init = 1; w_busy = busy; w_done = done; w_cb = cb; w_cnt = cnt;
++                printf("[GDCW] poll id %u: busy=%u done=%u cb=0x%08X cleanup=%u stat={%u,%#x}\n",
++                       cpu->r[4], busy, done, cb, cnt,
++                       cpu->r[5] ? sh4_read32(cpu, cpu->r[5]) : 0,
++                       cpu->r[5] ? sh4_read32(cpu, cpu->r[5] + 4) : 0);
++            }
++        }
++        /* The VCCD driver's poll treats 1 as "still processing" and
++         * 0xFFFFFFFF as "this id has ended"; on the end it reads the
++         * final status words (status 2 = completed) and runs its
++         * completion path. Answering 2 for ever left its pump looping
++         * and every read request waiting on a flag nothing set. */
++        uint32_t id  = cpu->r[4];
++        uint32_t out = cpu->r[5];
++        if (out) {
+             for (int i = 0; i < 4; i++)
+-                sh4_write32(cpu, cpu->r[5] + i * 4, 0);
++                sh4_write32(cpu, out + i * 4, 0);
+         }
+-        /* Report PROCESSING once, then COMPLETED. A driver written against a
+-         * real drive watches for the busy->done transition; handing it
+-         * COMPLETED on the first ask means that edge never happens, and the
+-         * ones that latch state on it just reissue the command forever. */
+-        if (cpu->r[4] != g_gdc_reported_id) {
+-            g_gdc_reported_id = cpu->r[4];
+-            return 1;   /* PROCESSING */
++        if (id != g_gdc_reported_id) {
++            g_gdc_reported_id = id;
++            return 1;   /* PROCESSING once: keep the busy->done edge */
++        }
++        if (out) {
++            sh4_write32(cpu, out + 0, 2);      /* command completed  */
++            sh4_write32(cpu, out + 4, 0x3A);   /* end-of-stream code */
++        }
++        /* Streaming commands end as "id gone" (-1): the VCCD read path runs
++         * its completion cleanup only on that answer. Everything else (INIT,
++         * TOC, queries) is answered COMPLETED - INIT re-issues for ever on a
++         * -1, which is what stalled the drive bring-up. */
++        uint32_t cmd = g_gdc_cmd_of_id[id % GDC_ID_SLOTS];
++        if (getenv("DCRECOMP_GDROM")) {
++            static int rlog = 0;
++            if (rlog < 6) {
++                rlog++;
++                printf("[GDCW2] out=0x%08X wrote {%u,%#x} readback {%u,%#x}\n",
++                       out, 2u, 0x3Au,
++                       out ? sh4_read32(cpu, out) : 0,
++                       out ? sh4_read32(cpu, out + 4) : 0);
++            }
++        }
++        if (cmd == 28 || cmd == 37 || cmd == 38 || cmd == 39) {
++            static int seen = 0;
++            if (seen < 6) {
++                seen++;
++                printf("[BIOS] gdrom: poll id %u (cmd %u) -> ended, stat={%u,%#x} stream=%d\n",
++                       id, cmd, out ? sh4_read32(cpu, out) : 0,
++                       out ? sh4_read32(cpu, out + 4) : 0, g_stream_open);
++            }
++            return -1;
+         }
+         return 2;   /* COMPLETED */
+     }
+     case 2:     /* ExecServer - nothing to advance, we finish synchronously */
+         return 0;
++    case 6: {   /* gdc_dma_transfer(handle, { addr, len }): hand the driver the
++                 * next stretch of the open stream. This is how a streaming
++                 * read actually moves data - the command block has no
++                 * destination of its own. */
++        static int xlog = 0;
++        uint32_t addr = cpu->r[5] ? sh4_read32(cpu, cpu->r[5]) : 0;
++        uint32_t len  = cpu->r[5] ? sh4_read32(cpu, cpu->r[5] + 4) : 0;
++        if (!g_stream_open) {
++            if (xlog < 4) { xlog++; printf("[BIOS] gdrom: dma xfer with no stream (hnd %u)\n", cpu->r[4]); }
++            return -1;
++        }
++        if (len && addr) {
++            uint32_t sectors = (len + GDC_SECTOR_SIZE - 1) / GDC_SECTOR_SIZE;
++            if (g_stream_lba + sectors > g_stream_end)
++                sectors = g_stream_end > g_stream_lba ? g_stream_end - g_stream_lba : 0;
++            if (xlog < 12) {
++                xlog++;
++                printf("[BIOS] gdrom: dma xfer lba %u x%u -> 0x%08X (%u bytes)\n",
++                       g_stream_lba, sectors, addr, len);
++            }
++            if (sectors) {
++                gdc_read_sectors(cpu, g_stream_lba, sectors, addr);
++                g_stream_lba   += sectors;
++                g_stream_bytes += sectors * GDC_SECTOR_SIZE;
++            }
++        }
++        return 0;
++    }
+     case 3:     /* InitSystem */
+         g_gdc_next_id = 1;
+         return 0;
+@@ -347,7 +485,15 @@
+             /* Drive status: 0 busy, 1 pause, 2 standby, 3 play, 4 seek,
+              * 5 scan, 6 open, 7 no disc, 8 retry, 9 error.
+              * Disc type: 0x00 CDDA, 0x10 CDROM, 0x20 XA, 0x30 CDI, 0x80 GDROM. */
+-            sh4_write32(cpu, cpu->r[4], 2);        /* standby: disc in, idle */
++            static int dlog = 0;
++            if (dlog < 6) {
++                dlog++;
++                printf("[BIOS] gdrom: drvstat -> %d (stream %d)\n",
++                       g_stream_open ? 0 : 2, g_stream_open);
++            }
++            sh4_write32(cpu, cpu->r[4], g_stream_open ? 0 : 2);
++            /* 0 busy while a stream is open (the VCCD completion poll only
++             * runs its callback on busy or open), 2 standby when idle. */
+             sh4_write32(cpu, cpu->r[4] + 4, 0x80); /* GD-ROM */
+         }
+         return 0;

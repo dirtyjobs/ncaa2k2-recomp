@@ -1,0 +1,31 @@
+--- a/src/platform/platform_sdl2.c
++++ b/src/platform/platform_sdl2.c
+@@ -219,7 +219,14 @@
+     while (SDL_PollEvent(&event)) {
+         switch (event.type) {
+         case SDL_QUIT:
++            /* 0077: closing the window has to terminate the process. The main
++             * loop runs the guest forever and never checks a quit flag, so
++             * before this a click on the window's close button only stopped
++             * event polling and the game kept running (or stayed stuck in a
++             * guest loop that never returns to the frame loop). */
+             g_running = false;
++            fflush(NULL);
++            exit(0);
+             break;
+ 
+         case SDL_WINDOWEVENT:
+--- a/src/recompiler/sh4_cpu.c
++++ b/src/recompiler/sh4_cpu.c
+@@ -410,6 +410,11 @@
+ 
+ void sh4_poll_irq(SH4CPU *cpu) {
+     if (!g_hardware) return;
++    /* 0077: pump SDL events here too, not only at frame end. A guest stall
++     * between frames (a long GD-ROM read, a stuck driver) stops the frame
++     * loop, and with it the only event poll - the window then ignores its
++     * close button until the stall ends. One poll per 512 irq checks. */
++    { static unsigned evt_n; if ((++evt_n & 0x1FF) == 0) platform_poll_events(g_hardware); }
+     (void)sh4_now_ms();                       /* init the vclock env once */
+     if (g_vclk_on) g_vclk_us += g_vclk_step_us;
+     /* ponytail: no nested interrupts. Hardware allows a handler that lowers

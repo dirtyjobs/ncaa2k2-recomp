@@ -1,0 +1,14 @@
+--- a/src/recompiler/sh4_cpu.c
++++ b/src/recompiler/sh4_cpu.c
+@@ -144,8 +144,10 @@
+            || (g_watch_addr2 && (addr & 0x1FFFFFFF) == (g_watch_addr2 & 0x1FFFFFFF));
+     if (hit) {
+         static unsigned long n = 0;
++        static int wall = -1;
++        if (wall < 0) wall = getenv("DCRECOMP_WATCHALL") ? 1 : 0;
+         n++;
+-        if (n <= 60 || (n % 5000) == 0) {
++        if (wall || n <= 60 || (n % 5000) == 0) {
+             printf("[WATCH] t=%llu irq=%llu masked=%llu sr=%08X write 0x%08X = 0x%08X\n", (unsigned long long)platform_get_ticks_ms(), (unsigned long long)g_irq_delivered, (unsigned long long)g_irq_masked, g_cpu_ref ? g_cpu_ref->sr : 0, addr, val);
+             sh4_dump_native_stack("watch");
+         }

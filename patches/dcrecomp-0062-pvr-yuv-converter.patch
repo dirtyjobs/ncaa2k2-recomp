@@ -1,0 +1,221 @@
+diff --git a/include/hal/dc_hardware.h b/include/hal/dc_hardware.h
+--- a/include/hal/dc_hardware.h
++++ b/include/hal/dc_hardware.h
+@@ -197,6 +197,10 @@
+ /* Finish any G2 transfer whose time is up. Safe to call often. */
+ void dc_g2_retire_finished(DCHardware *hw);
+ 
++/* PVR YUV converter (movie playback): YUV420 macroblocks -> UYVY in VRAM. */
++void dc_hw_yuv_init(DCHardware *hw);
++void dc_hw_yuv_data(DCHardware *hw, const uint8_t *data, uint32_t len);
++
+ /* The AICA's register block at 0x00700000, offset-relative. */
+ uint32_t dc_aica_reg_read(uint32_t off);
+ void dc_aica_reg_write(uint32_t off, uint32_t val);
+diff --git a/src/hal/dc_hardware.c b/src/hal/dc_hardware.c
+--- a/src/hal/dc_hardware.c
++++ b/src/hal/dc_hardware.c
+@@ -94,6 +94,114 @@
+ static int poll_count = 0;
+ static int poll_reported = 0;
+ 
++
++/* ---- PVR YUV converter (TA_YUV_TEX_BASE / CTRL / CNT) -------------------
++ * The movie player decodes MPEG-1 into 16x16 YUV420 macroblocks (384 bytes:
++ * 128 bytes UV then 256 bytes Y), sends them by DMA to 0x10800000, and the
++ * hardware re-orders each macroblock into UYVY into the VRAM texture named by
++ * YUV_TEX_BASE with the macroblock width from YUV_TEX_CTRL. The title then
++ * draws a YUV422-textured polygon over it. Without this the DMA is dropped
++ * and the texture stays zero (the video area renders solid dark green).
++ * Layout and walk follow Flycast core/hw/pvr/pvr_mem.cpp YUV_*. */
++#define PVR_YUV_ADDR_REG 0x005F8148u
++#define PVR_YUV_CFG_REG  0x005F814Cu
++#define PVR_YUV_CNT_REG  0x005F8150u
++
++typedef struct {
++    uint32_t dest;       /* VRAM byte offset of the next 16px column */
++    uint32_t blockcount; /* macroblocks per frame */
++    uint32_t x_curr, y_curr;
++    uint32_t x_size, y_size; /* texture size in pixels */
++    uint32_t index;      /* bytes in buf */
++    uint32_t cnt;        /* macroblocks converted (YUV_STAT) */
++    uint8_t  buf[384];
++} PVR2Yuv;
++static PVR2Yuv g_yuv;
++
++static void yuv_block8x8(const uint8_t *inuv, const uint8_t *iny, uint8_t *out, uint32_t xsz) {
++    uint8_t *line_out_0 = out + 0;
++    uint8_t *line_out_1 = out + xsz * 2;
++    for (int y = 0; y < 8; y += 2) {
++        for (int x = 0; x < 8; x += 2) {
++            uint8_t u = inuv[0];
++            uint8_t v = inuv[64];
++            line_out_0[0] = u; line_out_0[1] = iny[0];
++            line_out_0[2] = v; line_out_0[3] = iny[1];
++            line_out_1[0] = u; line_out_1[1] = iny[8 + 0];
++            line_out_1[2] = v; line_out_1[3] = iny[8 + 1];
++            inuv += 1; iny += 2;
++            line_out_0 += 4; line_out_1 += 4;
++        }
++        iny += 8; inuv += 4;
++        line_out_0 += xsz * 4 - 8 * 2;
++        line_out_1 += xsz * 4 - 8 * 2;
++    }
++}
++
++static void yuv_block384(const uint8_t *in, uint8_t *out, uint32_t xsz) {
++    const uint8_t *inuv = in;
++    const uint8_t *iny = in + 128;
++    yuv_block8x8(inuv + 0,  iny + 0,   out, xsz);                              /* (0,0) */
++    yuv_block8x8(inuv + 4,  iny + 64,  out + 8 * 2, xsz);                      /* (8,0) */
++    yuv_block8x8(inuv + 32, iny + 128, out + xsz * 8 * 2, xsz);                /* (0,8) */
++    yuv_block8x8(inuv + 36, iny + 192, out + xsz * 8 * 2 + 8 * 2, xsz);        /* (8,8) */
++}
++
++void dc_hw_yuv_init(DCHardware *hw) {
++    if (!hw) return;
++    uint32_t base = hw->hw_regs[hw_reg_idx(PVR_YUV_ADDR_REG)] & 0x00FFFFF8u;
++    uint32_t cfg  = hw->hw_regs[hw_reg_idx(PVR_YUV_CFG_REG)];
++    uint32_t u = cfg & 0x3Fu;        /* width  in 16px macroblocks, -1 */
++    uint32_t v = (cfg >> 8) & 0x3Fu; /* height in 16px macroblocks, -1 */
++    g_yuv.dest = base & 0x7FFFFFu;   /* 8 MB VRAM */
++    g_yuv.x_size = (u + 1) * 16;
++    g_yuv.y_size = (v + 1) * 16;
++    g_yuv.blockcount = (u + 1) * (v + 1);
++    g_yuv.x_curr = 0; g_yuv.y_curr = 0;
++    g_yuv.index = 0;
++    g_yuv.cnt = 0;
++}
++
++static void yuv_convert_macroblock(const uint8_t *in) {
++    uint8_t *vram = sh4_get_vram_ptr();
++    if (!vram || g_yuv.x_size == 0) return;
++    if (g_yuv.dest + g_yuv.x_size * 2u * 16u > DC_VRAM_SIZE) return;
++    yuv_block384(in, vram + g_yuv.dest, g_yuv.x_size);
++    g_yuv.dest += 32;
++    g_yuv.x_curr += 16;
++    if (g_yuv.x_curr == g_yuv.x_size) {
++        g_yuv.dest += 15 * g_yuv.x_size * 2;
++        g_yuv.x_curr = 0;
++        g_yuv.y_curr += 16;
++        if (g_yuv.y_curr == g_yuv.y_size) g_yuv.y_curr = 0;
++    }
++    g_yuv.cnt++;
++    if (g_yuv.blockcount == g_yuv.cnt) {
++        dc_hw_raise_istnrm(6); /* holly_YUV_DMA: SB_ISTNRM bit 6 */
++    }
++}
++
++void dc_hw_yuv_data(DCHardware *hw, const uint8_t *data, uint32_t len) {
++    if (!hw || !data || g_yuv.blockcount == 0) return;
++    if (g_yuv.blockcount == g_yuv.cnt) dc_hw_yuv_init(hw);
++    while (len > 0) {
++        uint32_t need = 384u - g_yuv.index;
++        uint32_t take = len < need ? len : need;
++        if (g_yuv.index == 0 && take == 384u) {
++            yuv_convert_macroblock(data);
++        } else {
++            memcpy(g_yuv.buf + g_yuv.index, data, take);
++            g_yuv.index += take;
++            if (g_yuv.index == 384u) {
++                yuv_convert_macroblock(g_yuv.buf);
++                g_yuv.index = 0;
++            }
++        }
++        data += take;
++        len -= take;
++    }
++}
++
+ uint32_t dc_hw_read32(DCHardware *hw, uint32_t addr) {
+     if (!hw) return 0;
+ 
+@@ -200,6 +308,9 @@
+         return result;
+     }
+ 
++    case PVR_YUV_CNT_REG:
++        return g_yuv.cnt;
++
+     default:
+         if (phys >= 0x005F6800 && phys < 0x005FA000) {
+             return hw->hw_regs[hw_reg_idx(phys)];
+@@ -442,9 +553,20 @@
+         }
+         break;
+ 
++    case PVR_YUV_ADDR_REG:
++        hw->hw_regs[hw_reg_idx(phys)] = val & 0x00FFFFF8u;
++        dc_hw_yuv_init(hw);
++        return;
++
++    case PVR_YUV_CFG_REG:
++        hw->hw_regs[hw_reg_idx(phys)] = val;
++        dc_hw_yuv_init(hw);
++        return;
++
+     case PVR_STARTRENDER:
+         hw->pvr_rendering = true;
+         hw->frame_count++;
++        dc_hw_yuv_init(hw);
+         if (hw->frame_count <= 3) {
+             int pkts, verts, polys;
+             pvr2_ta_get_stats(&pkts, &verts, &polys);
+@@ -595,6 +717,9 @@
+                             printf("[CH2-DMA] Sent %d packets (%u bytes) to TA FIFO\n",
+                                    packets, c2d_len);
+                         }
++                    } else if (dest_phys >= 0x10800000 && dest_phys < 0x11000000) {
++                        /* DMA to PVR YUV converter: YUV420 macroblocks */
++                        dc_hw_yuv_data(hw, ram + src_offset, c2d_len);
+                     } else if (dest_phys >= 0x11000000 && dest_phys < 0x12000000) {
+                         /* DMA to TA texture path â†’ VRAM write */
+                         uint8_t *vram = sh4_get_vram_ptr();
+@@ -703,6 +828,8 @@
+                         }
+                         printf("[PVR-DMA] Sent %d packets (%u bytes) to TA FIFO\n",
+                                packets, bytes);
++                    } else if (pvr_addr >= 0x10800000 && pvr_addr < 0x11000000) {
++                        dc_hw_yuv_data(hw, ram + ram_offset, bytes);
+                     } else {
+                         printf("[PVR-DMA] Non-TA destination 0x%08X (len=%u) - TODO\n",
+                                pvr_addr, bytes);
+@@ -739,6 +866,10 @@
+                 pvr2_ta_write(hw->ta_fifo);
+             }
+         }
++        if (phys >= 0x10800000 && phys < 0x11000000) {
++            uint32_t w = val;
++            dc_hw_yuv_data(hw, (const uint8_t *)&w, 4);
++        }
+         break;
+     }
+ }
+diff --git a/src/hal/pvr2_render.c b/src/hal/pvr2_render.c
+--- a/src/hal/pvr2_render.c
++++ b/src/hal/pvr2_render.c
+@@ -244,8 +244,8 @@
+     t->tcw = m->tcw;
+     t->vram = sh4_get_vram_ptr();
+     if (!t->vram) return 0;
+-    t->texU = t->tsp & 7;
+-    t->texV = (t->tsp >> 3) & 7;
++    t->texU = (t->tsp >> 3) & 7;   /* TSP bits 3-5 = U size (width) */
++    t->texV = t->tsp & 7;          /* TSP bits 0-2 = V size (height) */
+     t->fmt = (int)((t->tcw >> 27) & 7);
+     if (t->fmt == 7) t->fmt = 0;
+     if (t->fmt == 4) t->fmt = 2;          /* bumpmap: draw as 4444 */
+diff --git a/src/recompiler/sh4_cpu.c b/src/recompiler/sh4_cpu.c
+--- a/src/recompiler/sh4_cpu.c
++++ b/src/recompiler/sh4_cpu.c
+@@ -1503,6 +1503,10 @@
+ 
+     if (((dest >> 26) & 7) == 4 && (dest & 0x01FFFFE0) < 0x800000) {
+         pvr2_ta_write(cpu->sq[sq_idx]);
++    } else if (((dest >> 26) & 7) == 4 && (dest & 0x01FFFFE0) < 0x1000000u) {
++        /* SQ burst to the PVR YUV converter (0x10800000..0x10FFFFFF) */
++        DCHardware *yhw = sh4_get_hardware();
++        if (yhw) dc_hw_yuv_data(yhw, (const uint8_t *)cpu->sq[sq_idx], 32);
+     } else if (dest >= DC_RAM_BASE && dest < DC_RAM_BASE + cpu->ram_size) {
+         uint32_t offset = dest & cpu->ram_mask;
+         if (offset + 32 <= cpu->ram_size) {

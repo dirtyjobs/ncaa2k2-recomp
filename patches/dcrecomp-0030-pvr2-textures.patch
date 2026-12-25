@@ -1,0 +1,1191 @@
+--- a/include/hal/pvr2.h
++++ b/include/hal/pvr2.h
+@@ -35,8 +35,21 @@
+     float x, y, z;       /* Screen-space coords (z = 1/w) */
+     float u, v;          /* Texture coordinates */
+     float r, g, b, a;    /* Base color (RGBA 0-1) */
++    float or_, og_, ob_; /* Offset color RGB (added when PCW.Offset) */
++    int mat;             /* Material (polygon header state) index */
+ } PVR2RenderVertex;
+ 
++/* Polygon header state for rendering: enough of PCW/TSP/TCW to fetch
++ * the texture and apply shading/blending. */
++typedef struct {
++    uint32_t tsp;
++    uint32_t tcw;
++    uint32_t pcw;
++    uint32_t isp;
++    int textured;
++    int list;
++} PVR2Material;
++
+ /* Per-list triangle buffer */
+ typedef struct {
+     PVR2RenderVertex *vertices;
+@@ -64,6 +77,10 @@
+ /* Get TA statistics for current frame */
+ void pvr2_ta_get_stats(int *packets, int *vertices, int *polygons);
+ 
++/* Material table for the current frame (valid until the next reset). */
++const PVR2Material *pvr2_ta_get_material(int index);
++int pvr2_ta_get_material_count(void);
++
+ /* ========== OpenGL Renderer API ========== */
+ 
+ /* Initialize OpenGL renderer (call after GL context created) */
+--- a/src/hal/pvr2_ta.c
++++ b/src/hal/pvr2_ta.c
+@@ -24,6 +24,7 @@
+ 
+     /* Face color (for intensity vertex types) */
+     float face_r, face_g, face_b, face_a;
++    float face_or, face_og, face_ob;
+ 
+     /* Strip → triangle conversion */
+     PVR2RenderVertex strip_prev[2];
+@@ -32,6 +33,7 @@
+     /* 64-byte parameter buffering */
+     uint32_t pending[8];
+     uint32_t sprite_color;   /* Sprite Base Color, from the header */
++    uint32_t sprite_offs;    /* Sprite Offset Color, from the header */
+     int awaiting_second;   /* 0=no, 1=poly header, 2=vertex */
+ 
+     /* Triangle buffers per list type */
+@@ -45,8 +47,63 @@
+ 
+     /* Logging */
+     int log_countdown;
++
++    /* Current material index */
++    int current_material;
++
++    /* TA list latching: hardware only reads PCW.ListType on the first polygon
++     * of a list; subsequent polygons keep the current list until End Of List. */
++    int open_list;
++    int list_open;
+ } g_ta;
+ 
++/* ---- Material table ----------------------------------------------------
++ * One entry per distinct polygon header state (TSP/TCW/control bits) in the
++ * current frame; vertices carry the index so the renderer can bind the right
++ * texture and shading mode while drawing the list in submission order. */
++#define PVR2_MAT_MAX  8192
++#define PVR2_MAT_HASH 16384
++static PVR2Material g_mat[PVR2_MAT_MAX];
++static int g_mat_count;
++static struct { uint32_t k0, k1, k2; int idx; } g_mat_hash[PVR2_MAT_HASH];
++
++static int ta_material_lookup(uint32_t tsp, uint32_t tcw, uint32_t pcw,
++                              uint32_t isp, int list) {
++    uint32_t pcwk = (pcw & 0x7F) | ((uint32_t)(list & 7) << 8);
++    uint32_t h = (tsp * 2654435761u ^ tcw * 2246822519u ^ pcwk * 3266489917u)
++                 & (PVR2_MAT_HASH - 1);
++    for (int n = 0; n < PVR2_MAT_HASH; n++) {
++        int slot = (int)((h + (uint32_t)n) & (PVR2_MAT_HASH - 1));
++        int idx = g_mat_hash[slot].idx;
++        if (!idx) {
++            if (g_mat_count >= PVR2_MAT_MAX) return 0;
++            int ni = g_mat_count++;
++            g_mat[ni].tsp = tsp;
++            g_mat[ni].tcw = tcw;
++            g_mat[ni].pcw = pcw;
++            g_mat[ni].isp = isp;
++            g_mat[ni].textured = (int)((pcw >> 3) & 1);
++            g_mat[ni].list = list;
++            g_mat_hash[slot].k0 = tsp;
++            g_mat_hash[slot].k1 = tcw;
++            g_mat_hash[slot].k2 = pcwk;
++            g_mat_hash[slot].idx = ni + 1;
++            return ni;
++        }
++        if (g_mat_hash[slot].k0 == tsp && g_mat_hash[slot].k1 == tcw &&
++            g_mat_hash[slot].k2 == pcwk)
++            return idx - 1;
++    }
++    return 0;
++}
++
++const PVR2Material *pvr2_ta_get_material(int index) {
++    if (index < 0 || index >= g_mat_count) return NULL;
++    return &g_mat[index];
++}
++
++int pvr2_ta_get_material_count(void) { return g_mat_count; }
++
+ 
+ /* ========== Helpers ========== */
+ 
+@@ -57,6 +114,14 @@
+     *b = ((packed >>  0) & 0xFF) / 255.0f;
+ }
+ 
++/* The TA's 16-bit UV value is the upper half of an IEEE-754 float word. */
++static float uv_half_to_float(uint16_t h) {
++    uint32_t bits = (uint32_t)h << 16;
++    float f;
++    memcpy(&f, &bits, sizeof(f));
++    return f;
++}
++
+ static void emit_triangle_vertex(const PVR2RenderVertex *v) {
+     int list = g_ta.current_list;
+     if (list < 0 || list >= PVR2_NUM_LISTS) return;
+@@ -153,10 +218,10 @@
+     int offset   = (pcw >> 2) & 1;
+     int texture  = (pcw >> 3) & 1;
+ 
+-    /* Intensity + textured + offset → 64 bytes */
+-    if (col_type == 2 && texture && offset) return 64;
+-    /* Two-volume + intensity → 64 bytes */
+-    if (volume && col_type == 2) return 64;
++    /* Intensity with offset colour (type 2) or intensity two-volume (type 4):
++     * the face/offset colours are a second 32-byte packet. */
++    if (col_type == 2 && (offset || volume)) return 64;
++    (void)texture;
+ 
+     return 32;
+ }
+@@ -169,17 +234,23 @@
+     g_ta.isp = data[1];
+     g_ta.tsp = data[2];
+     g_ta.tcw = data[3];
+-    g_ta.current_list = (g_ta.pcw >> 24) & 7;
++    g_ta.current_list = g_ta.open_list;
+     g_ta.vert_type = ta_get_vert_type(g_ta.pcw);
+     g_ta.vert_size = ta_vert_size(g_ta.vert_type);
+     g_ta.strip_count = 0;
++    g_ta.current_material = ta_material_lookup(g_ta.tsp, g_ta.tcw, g_ta.pcw,
++                                               g_ta.isp, g_ta.current_list);
+ 
+     /* A sprite's colour is in its header, not its vertices. */
+-    if (((g_ta.pcw >> 29) & 7) == TA_PARAM_SPRITE)
++    if (((g_ta.pcw >> 29) & 7) == TA_PARAM_SPRITE) {
+         g_ta.sprite_color = data[4];
++        g_ta.sprite_offs = data[5];
++    }
+ 
+-    /* Extract face color for intensity mode */
+     int col_type = (g_ta.pcw >> 4) & 3;
++    int offset_bit = (g_ta.pcw >> 2) & 1;
++    int volume_bit = (g_ta.pcw >> 6) & 1;
++    g_ta.face_or = g_ta.face_og = g_ta.face_ob = 0.0f;
+     if (col_type == 2 || col_type == 3) {
+         union { uint32_t u; float f; } c;
+         if (size >= 64) {
+@@ -187,6 +258,12 @@
+             c.u = data[9];  g_ta.face_r = c.f;
+             c.u = data[10]; g_ta.face_g = c.f;
+             c.u = data[11]; g_ta.face_b = c.f;
++            if (offset_bit && !volume_bit) {
++                /* Type 2 header: base colour at data[8..11], offset at data[12..15] */
++                c.u = data[13]; g_ta.face_or = c.f;
++                c.u = data[14]; g_ta.face_og = c.f;
++                c.u = data[15]; g_ta.face_ob = c.f;
++            }
+         } else {
+             c.u = data[4]; g_ta.face_a = c.f;
+             c.u = data[5]; g_ta.face_r = c.f;
+@@ -256,15 +333,18 @@
+         c.u = data[4]; v.u = c.f;
+         c.u = data[5]; v.v = c.f;
+         unpack_color(data[6], &v.r, &v.g, &v.b, &v.a);
++        { float oa; unpack_color(data[7], &v.or_, &v.og_, &v.ob_, &oa); }
+         break;
+ 
+     case 4: /* Textured, packed color, 16-bit UV */
+         c.u = data[1]; v.x = c.f;
+         c.u = data[2]; v.y = c.f;
+         c.u = data[3]; v.z = c.f;
+-        /* 16-bit UV packed in data[4] - skip for now */
+-        v.u = 0; v.v = 0;
++        /* 16-bit UVs packed in data[4] as {u16 v, u16 u} (half floats). */
++        v.u = uv_half_to_float((uint16_t)(data[4] >> 16));
++        v.v = uv_half_to_float((uint16_t)(data[4] & 0xFFFF));
+         unpack_color(data[6], &v.r, &v.g, &v.b, &v.a);
++        { float oa; unpack_color(data[7], &v.or_, &v.og_, &v.ob_, &oa); }
+         break;
+ 
+     case 5: /* Textured, float RGBA, 32-bit UV (64-byte) */
+@@ -273,11 +353,30 @@
+         c.u = data[3]; v.z = c.f;
+         c.u = data[4]; v.u = c.f;
+         c.u = data[5]; v.v = c.f;
+-        /* Colors in second 32 bytes (data[8..11]) */
++        /* Colors in second 32 bytes (data[8..11]), offset in data[12..15] */
+         c.u = data[8];  v.a = c.f;
+         c.u = data[9];  v.r = c.f;
+         c.u = data[10]; v.g = c.f;
+         c.u = data[11]; v.b = c.f;
++        c.u = data[13]; v.or_ = c.f;
++        c.u = data[14]; v.og_ = c.f;
++        c.u = data[15]; v.ob_ = c.f;
++        break;
++
++    case 6: /* Textured, float RGBA, 16-bit UV (64-byte) */
++        c.u = data[1]; v.x = c.f;
++        c.u = data[2]; v.y = c.f;
++        c.u = data[3]; v.z = c.f;
++        v.u = uv_half_to_float((uint16_t)(data[4] >> 16));
++        v.v = uv_half_to_float((uint16_t)(data[4] & 0xFFFF));
++        /* Colors in second 32 bytes (data[8..11]), offset in data[12..15] */
++        c.u = data[8];  v.a = c.f;
++        c.u = data[9];  v.r = c.f;
++        c.u = data[10]; v.g = c.f;
++        c.u = data[11]; v.b = c.f;
++        c.u = data[13]; v.or_ = c.f;
++        c.u = data[14]; v.og_ = c.f;
++        c.u = data[15]; v.ob_ = c.f;
+         break;
+ 
+     case 7: /* Textured, intensity, 32-bit UV */
+@@ -293,13 +392,20 @@
+             v.b = g_ta.face_b * intensity;
+             v.a = g_ta.face_a;
+         }
++        c.u = data[7]; {
++            float oi = c.f;
++            v.or_ = g_ta.face_or * oi;
++            v.og_ = g_ta.face_og * oi;
++            v.ob_ = g_ta.face_ob * oi;
++        }
+         break;
+ 
+     case 8: /* Textured, intensity, 16-bit UV */
+         c.u = data[1]; v.x = c.f;
+         c.u = data[2]; v.y = c.f;
+         c.u = data[3]; v.z = c.f;
+-        v.u = 0; v.v = 0;
++        v.u = uv_half_to_float((uint16_t)(data[4] >> 16));
++        v.v = uv_half_to_float((uint16_t)(data[4] & 0xFFFF));
+         c.u = data[6]; {
+             float intensity = c.f;
+             v.r = g_ta.face_r * intensity;
+@@ -307,6 +413,32 @@
+             v.b = g_ta.face_b * intensity;
+             v.a = g_ta.face_a;
+         }
++        c.u = data[7]; {
++            float oi = c.f;
++            v.or_ = g_ta.face_or * oi;
++            v.og_ = g_ta.face_og * oi;
++            v.ob_ = g_ta.face_ob * oi;
++        }
++        break;
++
++    case 9: /* Non-textured, packed color, two volumes */
++        c.u = data[1]; v.x = c.f;
++        c.u = data[2]; v.y = c.f;
++        c.u = data[3]; v.z = c.f;
++        unpack_color(data[4], &v.r, &v.g, &v.b, &v.a);
++        break;
++
++    case 10: /* Non-textured, intensity, two volumes */
++        c.u = data[1]; v.x = c.f;
++        c.u = data[2]; v.y = c.f;
++        c.u = data[3]; v.z = c.f;
++        c.u = data[4]; {
++            float intensity = c.f;
++            v.r = g_ta.face_r * intensity;
++            v.g = g_ta.face_g * intensity;
++            v.b = g_ta.face_b * intensity;
++            v.a = g_ta.face_a;
++        }
+         break;
+ 
+     case 15:   /* Sprite, untextured */
+@@ -321,6 +453,17 @@
+             c.u = data[off[k][1]]; q[k].y = c.f;
+             c.u = data[off[k][2]]; q[k].z = c.f;
+             unpack_color(g_ta.sprite_color, &q[k].r, &q[k].g, &q[k].b, &q[k].a);
++            { float oa; unpack_color(g_ta.sprite_offs, &q[k].or_, &q[k].og_, &q[k].ob_, &oa); }
++            q[k].mat = g_ta.current_material;
++        }
++        if (g_ta.vert_type == 16) {
++            for (int k = 0; k < 3; k++) {
++                uint32_t w = data[13 + k];
++                q[k].u = uv_half_to_float((uint16_t)(w >> 16));
++                q[k].v = uv_half_to_float((uint16_t)(w & 0xFFFF));
++            }
++            q[3].u = q[1].u + q[2].u - q[0].u;
++            q[3].v = q[1].v + q[2].v - q[0].v;
+         }
+         /* Two triangles, sharing the A-C diagonal. */
+         emit_triangle_vertex(&q[0]); emit_triangle_vertex(&q[1]);
+@@ -342,17 +485,13 @@
+         break;
+     }
+ 
++    v.mat = g_ta.current_material;
+     process_strip_vertex(&v, end_of_strip);
+ }
+ 
+ 
+ /* ========== Packet Entry Point ========== */
+ 
+-/* The list a game is currently filling. An End Of List parameter carries no
+- * usable list type of its own, so the interrupt it raises is the one for
+- * whatever list the polygons before it belonged to. */
+-static int open_list = 0;
+-
+ static void ta_process_packet(const uint32_t *data) {
+     int para_type = (data[0] >> 29) & 7;
+     type_counts[para_type]++;
+@@ -364,8 +503,9 @@
+          * translucent and translucent modifier are consecutive; punch-through
+          * sits on its own bit. */
+         static const int eol_bit[8] = { 7, 8, 9, 10, 21, 21, 21, 21 };
+-        dc_hw_raise_ta_eol(eol_bit[open_list & 7]);
++        dc_hw_raise_ta_eol(eol_bit[g_ta.open_list & 7]);
+         g_ta.strip_count = 0;
++        g_ta.list_open = 0;
+         break;
+     }
+ 
+@@ -375,9 +515,11 @@
+ 
+     case TA_PARAM_POLYGON:
+     case TA_PARAM_SPRITE: {
+-        int lt = (data[0] >> 24) & 7;
+-        open_list = lt;
+-        list_type_hist[lt]++;
++        if (!g_ta.list_open) {
++            g_ta.open_list = (data[0] >> 24) & 7;
++            g_ta.list_open = 1;
++        }
++        list_type_hist[g_ta.open_list]++;
+         int poly_size = ta_poly_size(data[0]);
+         if (poly_size == 64) {
+             memcpy(g_ta.pending, data, 32);
+@@ -408,7 +550,9 @@
+ 
+ void pvr2_ta_init(void) {
+     memset(&g_ta, 0, sizeof(g_ta));
+-
++    memset(g_mat_hash, 0, sizeof(g_mat_hash));
++    g_mat_count = 0;
++    g_ta.current_material = 0;
+     for (int i = 0; i < PVR2_NUM_LISTS; i++) {
+         g_ta.lists[i].capacity = PVR2_MAX_VERTICES;
+         g_ta.lists[i].vertices = (PVR2RenderVertex *)calloc(
+@@ -497,6 +641,11 @@
+     for (int i = 0; i < PVR2_NUM_LISTS; i++) {
+         g_ta.lists[i].count = 0;
+     }
++    memset(g_mat_hash, 0, sizeof(g_mat_hash));
++    g_mat_count = 0;
++    g_ta.current_material = 0;
++    g_ta.open_list = 0;
++    g_ta.list_open = 0;
+     g_ta.strip_count = 0;
+     g_ta.awaiting_second = 0;
+     g_ta.total_vertices = 0;
+--- a/src/hal/pvr2_render.c
++++ b/src/hal/pvr2_render.c
+@@ -2,14 +2,18 @@
+  * PowerVR2 OpenGL Renderer
+  *
+  * Renders PVR2 triangle lists using OpenGL 3.3 core.
+- * Currently renders colored triangles without texturing.
++ * Textured polygons: TA polygon headers carry TSP/TCW; the renderer decodes
++ * the referenced texture out of VRAM (twiddled / strided / VQ / paletted,
++ * 1555 / 565 / 4444) into an RGBA8 GL texture and draws the list in
++ * submission order, switching texture/shading state per material.
+  */
+ 
+ #include "hal/pvr2.h"
++#include "hal/dc_hardware.h"
+ #include "recompiler/sh4_cpu.h"
+ #include <stdlib.h>
+ #include <stdio.h>
+-#include <stdlib.h>
++#include <string.h>
+ 
+ #ifdef HAS_OPENGL
+ 
+@@ -19,6 +23,16 @@
+ static GLuint g_vao;
+ static GLuint g_vbo;
+ static GLint  g_uniform_screen_size;
++static GLint  g_u_tex;
++static GLint  g_u_textured;
++static GLint  g_u_shade;
++static GLint  g_u_usealpha;
++static GLint  g_u_ignoretexa;
++static GLint  g_u_offset;
++static GLint  g_u_flipu;
++static GLint  g_u_flipv;
++static GLint  g_u_alphatest;
++static GLuint g_white_tex;
+ static int    g_width = 640;
+ static int    g_height = 480;
+ 
+@@ -28,23 +42,55 @@
+     "layout(location = 0) in vec3 aPos;\n"
+     "layout(location = 1) in vec2 aUV;\n"
+     "layout(location = 2) in vec4 aColor;\n"
++    "layout(location = 3) in vec3 aOffset;\n"
++    "out vec2 vUV;\n"
+     "out vec4 vColor;\n"
++    "out vec3 vOffset;\n"
+     "uniform vec2 uScreenSize;\n"
+     "void main() {\n"
+     "    float x = (aPos.x / uScreenSize.x) * 2.0 - 1.0;\n"
+     "    float y = 1.0 - (aPos.y / uScreenSize.y) * 2.0;\n"
+-    "    float z = clamp(aPos.z * 0.0001, 0.0, 1.0);\n"
++    "    float w = 100000.0 * max(aPos.z, 0.0);\n"
++    "    float z = clamp(log2(1.0 + w) / 34.0, 0.0, 1.0);\n"
+     "    gl_Position = vec4(x, y, z, 1.0);\n"
++    "    vUV = aUV;\n"
+     "    vColor = aColor;\n"
++    "    vOffset = aOffset;\n"
+     "}\n";
+ 
+-/* Fragment shader: pass-through color */
++/* Fragment shader: sample texture according to the polygon's TSP, combine
++ * with the vertex colour using the shading instruction. */
+ static const char *frag_shader_src =
+     "#version 330 core\n"
++    "in vec2 vUV;\n"
+     "in vec4 vColor;\n"
++    "in vec3 vOffset;\n"
+     "out vec4 FragColor;\n"
++    "uniform sampler2D uTex;\n"
++    "uniform int uTextured;\n"
++    "uniform int uShade;\n"
++    "uniform int uUseAlpha;\n"
++    "uniform int uIgnoreTexA;\n"
++    "uniform int uOffset;\n"
++    "uniform int uFlipU;\n"
++    "uniform int uFlipV;\n"
++    "uniform float uAlphaTest;\n"
+     "void main() {\n"
+-    "    FragColor = vColor;\n"
++    "    vec4 c = vColor;\n"
++    "    if (uUseAlpha == 0 || uTextured == 0) c.a = 1.0;\n"
++    "    if (uTextured != 0) {\n"
++    "        vec2 uv = vec2(uFlipU != 0 ? 1.0 - vUV.x : vUV.x,\n"
++    "                       uFlipV != 0 ? 1.0 - vUV.y : vUV.y);\n"
++    "        vec4 t = texture(uTex, uv);\n"
++    "        if (uIgnoreTexA != 0) t.a = 1.0;\n"
++    "        if (uShade == 0) c = t;\n"
++    "        else if (uShade == 1) { c.rgb *= t.rgb; c.a = t.a; }\n"
++    "        else if (uShade == 2) c.rgb = mix(c.rgb, t.rgb, t.a);\n"
++    "        else c *= t;\n"
++    "        if (uOffset != 0) c.rgb += vOffset;\n"
++    "    }\n"
++    "    if (uAlphaTest >= 0.0 && c.a < uAlphaTest) discard;\n"
++    "    FragColor = c;\n"
+     "}\n";
+ 
+ static GLuint compile_shader(GLenum type, const char *source) {
+@@ -62,6 +108,375 @@
+     return shader;
+ }
+ 
++/* ---- Texture decode ---------------------------------------------------- */
++
++static uint32_t twiddle_calc(uint32_t x, uint32_t y, uint32_t x_sz, uint32_t y_sz) {
++    uint32_t rv = 0, sh = 0;
++    x_sz >>= 1;
++    y_sz >>= 1;
++    while (x_sz || y_sz) {
++        if (y_sz) { rv |= (y & 1) << sh; y_sz >>= 1; y >>= 1; sh++; }
++        if (x_sz) { rv |= (x & 1) << sh; x_sz >>= 1; x >>= 1; sh++; }
++    }
++    return rv;
++}
++
++static void unpack16(int fmt, uint16_t v, uint8_t *o) {
++    if (fmt == 1) {                       /* RGB565 */
++        unsigned r = (v >> 11) & 0x1F, g = (v >> 5) & 0x3F, b = v & 0x1F;
++        o[0] = (uint8_t)((r << 3) | (r >> 2));
++        o[1] = (uint8_t)((g << 2) | (g >> 4));
++        o[2] = (uint8_t)((b << 3) | (b >> 2));
++        o[3] = 255;
++    } else if (fmt == 2) {                /* ARGB4444 */
++        unsigned a = (v >> 12) & 0xF, r = (v >> 8) & 0xF, g = (v >> 4) & 0xF, b = v & 0xF;
++        o[0] = (uint8_t)(r * 17); o[1] = (uint8_t)(g * 17);
++        o[2] = (uint8_t)(b * 17); o[3] = (uint8_t)(a * 17);
++    } else {                              /* ARGB1555 */
++        unsigned a = (v >> 15) & 1, r = (v >> 10) & 0x1F, g = (v >> 5) & 0x1F, b = v & 0x1F;
++        o[0] = (uint8_t)((r << 3) | (r >> 2));
++        o[1] = (uint8_t)((g << 3) | (g >> 2));
++        o[2] = (uint8_t)((b << 3) | (b >> 2));
++        o[3] = a && v ? 255 : 0;
++    }
++}
++
++static void pal_unpack(uint32_t word, uint32_t pfmt, uint8_t *o) {
++    switch (pfmt & 3) {
++    case 0: unpack16(0, (uint16_t)word, o); break;
++    case 1: unpack16(1, (uint16_t)word, o); break;
++    case 2: unpack16(2, (uint16_t)word, o); break;
++    default:
++        o[0] = (uint8_t)((word >> 16) & 0xFF);
++        o[1] = (uint8_t)((word >> 8) & 0xFF);
++        o[2] = (uint8_t)(word & 0xFF);
++        o[3] = (uint8_t)((word >> 24) & 0xFF);
++        break;
++    }
++}
++
++static uint64_t hash_bytes(uint64_t h, const void *p, size_t n) {
++    const uint8_t *b = (const uint8_t *)p;
++    for (size_t i = 0; i < n; i++) {
++        h ^= b[i];
++        h *= 1099511628211ULL;
++    }
++    return h;
++}
++
++static const uint32_t k_other_mip[11] = {
++    0x3, 0x4, 0x8, 0x18, 0x58, 0x158, 0x558, 0x1558, 0x5558, 0x15558, 0x55558
++};
++static const uint32_t k_vq_mip[11] = {
++    0x800 + 0x00000, 0x800 + 0x00001, 0x800 + 0x00002, 0x800 + 0x00006,
++    0x800 + 0x00016, 0x800 + 0x00056, 0x800 + 0x00156, 0x800 + 0x00556,
++    0x800 + 0x01556, 0x800 + 0x05556, 0x800 + 0x15556
++};
++
++typedef struct {
++    uint32_t tsp, tcw;
++    int texU, texV, fmt, vq, mip, scan, stride_sel, pal4, pal8, paletted, bpp;
++    uint32_t addr, pal_base, pal_count, pal_ctrl, stride_pixels;
++    int w, h;
++    const uint8_t *vram, *data, *cb;
++    const uint32_t *pal;
++} TexInfo;
++
++static int tex_parse(const PVR2Material *m, TexInfo *t) {
++    memset(t, 0, sizeof(*t));
++    t->tsp = m->tsp;
++    t->tcw = m->tcw;
++    t->vram = sh4_get_vram_ptr();
++    if (!t->vram) return 0;
++    t->texU = t->tsp & 7;
++    t->texV = (t->tsp >> 3) & 7;
++    t->fmt = (int)((t->tcw >> 27) & 7);
++    if (t->fmt == 7) t->fmt = 0;
++    if (t->fmt == 4) t->fmt = 2;          /* bumpmap: draw as 4444 */
++    if (t->fmt == 3) return 0;            /* YUV422 not supported */
++    t->vq = (int)((t->tcw >> 30) & 1);
++    t->mip = (int)((t->tcw >> 31) & 1);
++    t->scan = (int)((t->tcw >> 26) & 1);
++    t->stride_sel = (int)((t->tcw >> 25) & 1);
++    t->pal4 = (t->fmt == 5);
++    t->pal8 = (t->fmt == 6);
++    t->paletted = t->pal4 || t->pal8;
++    if (t->paletted) { t->scan = 0; t->stride_sel = 0; }
++    if (t->scan && (t->paletted || t->fmt > 2)) t->scan = 0;
++    t->addr = ((t->tcw & 0x1FFFFF) << 3) & 0x7FFFFF;
++    t->w = 8 << t->texU;
++    t->h = 8 << t->texV;
++    if (t->mip) t->h = t->w;
++    t->bpp = t->pal4 ? 4 : t->pal8 ? 8 : 16;
++    t->stride_pixels = (uint32_t)t->w;
++    if (t->scan) {
++        if (t->vq) return 0;              /* planar VQ not supported */
++        if (t->stride_sel) {
++            uint32_t tc = dc_hw_pvr_reg(0x005F80E4) & 31;
++            t->stride_pixels = tc * 32;
++            if (!t->stride_pixels) t->stride_pixels = (uint32_t)t->w;
++        }
++        t->data = t->vram + t->addr;
++    } else if (t->vq) {
++        uint32_t off = 0x800;
++        if (t->mip) off = k_vq_mip[t->texU + 3];
++        if (t->addr + off > DC_VRAM_SIZE) return 0;
++        t->data = t->vram + t->addr + off;
++    } else {
++        uint32_t off = 0;
++        if (t->mip) off = (k_other_mip[t->texU + 3] * (uint32_t)t->bpp) / 8;
++        if (t->addr + off > DC_VRAM_SIZE) return 0;
++        t->data = t->vram + t->addr + off;
++    }
++    if (t->data < t->vram || t->data >= t->vram + DC_VRAM_SIZE) return 0;
++    t->pal_ctrl = dc_hw_pvr_reg(0x005F8108) & 3;
++    t->pal = dc_hw_palette_ram();
++    if (t->paletted) {
++        if (!t->pal) return 0;
++        uint32_t sel = (t->tcw >> 21) & 0x3F;
++        if (t->pal4) { t->pal_base = sel << 4; t->pal_count = 16; }
++        else         { t->pal_base = (sel >> 4) << 8; t->pal_count = 256; }
++        if (t->pal_base + t->pal_count > 1024) return 0;
++    }
++    t->cb = t->vram + t->addr;
++    if (t->vq && t->addr + 0x800 > DC_VRAM_SIZE) return 0;
++    return 1;
++}
++
++static uint64_t tex_sig(const TexInfo *t) {
++    uint64_t sig = 1469598103934665603ULL;
++    sig = hash_bytes(sig, &t->tsp, 4);
++    sig = hash_bytes(sig, &t->tcw, 4);
++    sig = hash_bytes(sig, &t->pal_ctrl, 4);
++    uint32_t len;
++    if (t->mip) {
++        uint32_t off = t->vq ? k_vq_mip[t->texU + 3]
++                             : (k_other_mip[t->texU + 3] * (uint32_t)t->bpp) / 8;
++        len = off + (uint32_t)t->w * (uint32_t)t->h * (uint32_t)t->bpp / 8;
++    } else {
++        len = (uint32_t)t->w * (uint32_t)t->h * (uint32_t)t->bpp / 8;
++    }
++    if (t->vq) len += 0x800;
++    if (t->scan) len = t->stride_pixels * (uint32_t)t->h * 2;
++    if (t->addr < DC_VRAM_SIZE) {
++        if (len > DC_VRAM_SIZE - t->addr) len = DC_VRAM_SIZE - t->addr;
++        sig = hash_bytes(sig, t->vram + t->addr, len);
++    }
++    if (t->paletted && t->pal)
++        sig = hash_bytes(sig, t->pal + t->pal_base, t->pal_count * 4);
++    return sig;
++}
++
++static uint8_t *tex_decode(const TexInfo *t) {
++    const uint8_t *vram = t->vram, *data = t->data, *cb = t->cb;
++    const uint32_t *pal = t->pal;
++    int w = t->w, h = t->h, fmt = t->fmt, vq = t->vq, scan = t->scan;
++    int pal4 = t->pal4, pal8 = t->pal8;
++    uint32_t pal_base = t->pal_base, pal_ctrl = t->pal_ctrl;
++    uint32_t addr = t->addr, stride_pixels = t->stride_pixels;
++
++    uint8_t *rgba = (uint8_t *)malloc((size_t)w * (size_t)h * 4);
++    if (!rgba) return NULL;
++
++#define PUT(xx, yy, raw, ispal, idx) do { \
++        uint8_t _o[4]; \
++        if (ispal) pal_unpack(pal[pal_base + (idx)], pal_ctrl, _o); \
++        else unpack16(fmt, (raw), _o); \
++        memcpy(rgba + (((size_t)(yy) * (size_t)w + (size_t)(xx)) << 2), _o, 4); \
++    } while (0)
++#define RD16(p) ((uint16_t)((p)[0] | ((p)[1] << 8)))
++
++    if (!scan && pal4 && vq) {
++        for (int y = 0; y + 4 <= h; y += 4)
++            for (int x = 0; x + 4 <= w; x += 4) {
++                uint32_t blk = twiddle_calc((uint32_t)x, (uint32_t)y, (uint32_t)w, (uint32_t)h) / 16;
++                uint8_t code = data[blk];
++                const uint8_t *p = cb + code * 8;
++                static const int pos[16][2] = {
++                    {0,0},{0,1},{1,0},{1,1},{0,2},{0,3},{1,2},{1,3},
++                    {2,0},{2,1},{3,0},{3,1},{2,2},{2,3},{3,2},{3,3}
++                };
++                for (int k = 0; k < 8; k++) {
++                    PUT(x + pos[k*2][0], y + pos[k*2][1], 0, 1, p[k] & 0xF);
++                    PUT(x + pos[k*2+1][0], y + pos[k*2+1][1], 0, 1, (p[k] >> 4) & 0xF);
++                }
++            }
++    } else if (!scan && pal8 && vq) {
++        for (int y = 0; y + 4 <= h; y += 4)
++            for (int x = 0; x + 2 <= w; x += 2) {
++                uint32_t blk = twiddle_calc((uint32_t)x, (uint32_t)y, (uint32_t)w, (uint32_t)h) / 8;
++                uint8_t code = data[blk];
++                const uint8_t *p = cb + code * 8;
++                static const int pos[8][2] = {
++                    {0,0},{0,1},{1,0},{1,1},{0,2},{0,3},{1,2},{1,3}
++                };
++                for (int k = 0; k < 8; k++)
++                    PUT(x + pos[k][0], y + pos[k][1], 0, 1, p[k]);
++            }
++    } else if (!scan && pal4) {
++        for (int y = 0; y + 4 <= h; y += 4)
++            for (int x = 0; x + 4 <= w; x += 4) {
++                uint32_t blk = twiddle_calc((uint32_t)x, (uint32_t)y, (uint32_t)w, (uint32_t)h) / 16;
++                const uint8_t *p = data + (blk << 3);
++                static const int pos[16][2] = {
++                    {0,0},{0,1},{1,0},{1,1},{0,2},{0,3},{1,2},{1,3},
++                    {2,0},{2,1},{3,0},{3,1},{2,2},{2,3},{3,2},{3,3}
++                };
++                for (int k = 0; k < 8; k++) {
++                    PUT(x + pos[k*2][0], y + pos[k*2][1], 0, 1, p[k] & 0xF);
++                    PUT(x + pos[k*2+1][0], y + pos[k*2+1][1], 0, 1, (p[k] >> 4) & 0xF);
++                }
++            }
++    } else if (!scan && pal8) {
++        for (int y = 0; y + 4 <= h; y += 4)
++            for (int x = 0; x + 2 <= w; x += 2) {
++                uint32_t blk = twiddle_calc((uint32_t)x, (uint32_t)y, (uint32_t)w, (uint32_t)h) / 8;
++                const uint8_t *p = data + (blk << 3);
++                static const int pos[8][2] = {
++                    {0,0},{0,1},{1,0},{1,1},{0,2},{0,3},{1,2},{1,3}
++                };
++                for (int k = 0; k < 8; k++)
++                    PUT(x + pos[k][0], y + pos[k][1], 0, 1, p[k]);
++            }
++    } else if (!scan && vq) {
++        for (int y = 0; y + 2 <= h; y += 2)
++            for (int x = 0; x + 2 <= w; x += 2) {
++                uint32_t blk = twiddle_calc((uint32_t)x, (uint32_t)y, (uint32_t)w, (uint32_t)h) / 4;
++                uint8_t code = data[blk];
++                const uint8_t *p = cb + code * 8;
++                PUT(x,     y,     RD16(p + 0), 0, 0);
++                PUT(x,     y + 1, RD16(p + 2), 0, 0);
++                PUT(x + 1, y,     RD16(p + 4), 0, 0);
++                PUT(x + 1, y + 1, RD16(p + 6), 0, 0);
++            }
++    } else if (!scan) {
++        for (int y = 0; y + 2 <= h; y += 2)
++            for (int x = 0; x + 2 <= w; x += 2) {
++                uint32_t blk = twiddle_calc((uint32_t)x, (uint32_t)y, (uint32_t)w, (uint32_t)h) / 4;
++                const uint8_t *p = data + (blk << 3);
++                PUT(x,     y,     RD16(p + 0), 0, 0);
++                PUT(x,     y + 1, RD16(p + 2), 0, 0);
++                PUT(x + 1, y,     RD16(p + 4), 0, 0);
++                PUT(x + 1, y + 1, RD16(p + 6), 0, 0);
++            }
++    } else {
++        /* Planar / strided 16-bit: row-major pixels. */
++        for (int y = 0; y < h; y++)
++            for (int x = 0; x < w; x++) {
++                size_t off = ((size_t)y * stride_pixels + (size_t)x) * 2;
++                if (addr + off + 1 >= DC_VRAM_SIZE) continue;
++                uint16_t raw = RD16(vram + addr + off);
++                PUT(x, y, raw, 0, 0);
++            }
++    }
++#undef PUT
++#undef RD16
++    return rgba;
++}
++
++/* ---- GL texture cache -------------------------------------------------- */
++
++typedef struct {
++    int used;
++    uint32_t tsp, tcw;
++    uint64_t sig;
++    GLuint tex;
++    int w, h;
++    int filter, clampu, clampv;
++} TexEntry;
++
++#define TEX_CACHE_SIZE 2048
++static TexEntry g_tex_cache[TEX_CACHE_SIZE];
++static int g_tex_initialized;
++
++/* Per-frame material -> GL texture memo (material indices restart each frame). */
++static unsigned g_frame_stamp;
++static unsigned g_mat_stamp[8192];
++static GLuint g_mat_texid[8192];
++
++static void tex_cache_init(void) {
++    if (g_tex_initialized) return;
++    memset(g_tex_cache, 0, sizeof(g_tex_cache));
++    g_tex_initialized = 1;
++}
++
++static GLuint material_texture(const PVR2Material *m, int mat_idx) {
++    if (!m || !m->textured) return 0;
++    if (mat_idx >= 0 && mat_idx < 8192 && g_frame_stamp &&
++        g_mat_stamp[mat_idx] == g_frame_stamp)
++        return g_mat_texid[mat_idx];
++    tex_cache_init();
++
++    TexInfo ti;
++    if (!tex_parse(m, &ti)) {
++        if (mat_idx >= 0 && mat_idx < 8192 && g_frame_stamp) {
++            g_mat_stamp[mat_idx] = g_frame_stamp;
++            g_mat_texid[mat_idx] = 0;
++        }
++        return 0;
++    }
++
++    uint32_t key_tsp = m->tsp, key_tcw = m->tcw;
++    uint32_t h = (key_tsp * 2654435761u ^ key_tcw * 2246822519u) & (TEX_CACHE_SIZE - 1);
++    TexEntry *e = NULL;
++    for (int n = 0; n < TEX_CACHE_SIZE; n++) {
++        TexEntry *c = &g_tex_cache[(h + (uint32_t)n) & (TEX_CACHE_SIZE - 1)];
++        if (!c->used) { e = c; break; }
++        if (c->tsp == key_tsp && c->tcw == key_tcw) { e = c; break; }
++    }
++    if (!e) return 0;
++
++    uint64_t sig = tex_sig(&ti);
++    if (!e->used || e->sig != sig || e->w != ti.w || e->h != ti.h) {
++        uint8_t *rgba = tex_decode(&ti);
++        if (!rgba) return 0;
++        if (!e->used) {
++            e->used = 1;
++            e->tsp = key_tsp;
++            e->tcw = key_tcw;
++            e->sig = 0;
++            glGenTextures(1, &e->tex);
++        }
++        glBindTexture(GL_TEXTURE_2D, e->tex);
++        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, ti.w, ti.h, 0,
++                     GL_RGBA, GL_UNSIGNED_BYTE, rgba);
++        free(rgba);
++        e->sig = sig; e->w = ti.w; e->h = ti.h;
++        e->filter = -1;
++    }
++
++    int filter = (int)((m->tsp >> 13) & 3);
++    int clampv = (int)((m->tsp >> 15) & 1);
++    int clampu = (int)((m->tsp >> 16) & 1);
++    if (e->filter != filter) {
++        glBindTexture(GL_TEXTURE_2D, e->tex);
++        GLint f = (filter == 0) ? GL_NEAREST : GL_LINEAR;
++        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, f);
++        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, f);
++        e->filter = filter;
++    }
++    if (e->clampu != clampu) {
++        glBindTexture(GL_TEXTURE_2D, e->tex);
++        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S,
++                        clampu ? GL_CLAMP_TO_EDGE : GL_REPEAT);
++        e->clampu = clampu;
++    }
++    if (e->clampv != clampv) {
++        glBindTexture(GL_TEXTURE_2D, e->tex);
++        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T,
++                        clampv ? GL_CLAMP_TO_EDGE : GL_REPEAT);
++        e->clampv = clampv;
++    }
++    if (mat_idx >= 0 && mat_idx < 8192 && g_frame_stamp) {
++        g_mat_stamp[mat_idx] = g_frame_stamp;
++        g_mat_texid[mat_idx] = e->tex;
++        return e->tex;
++    }
++    return e->tex;
++}
++
++/* ---- Init / destroy ---------------------------------------------------- */
++
+ int pvr2_render_init(int width, int height) {
+     g_width = width;
+     g_height = height;
+@@ -101,6 +516,15 @@
+     glDeleteShader(fs);
+ 
+     g_uniform_screen_size = glGetUniformLocation(g_shader, "uScreenSize");
++    g_u_tex = glGetUniformLocation(g_shader, "uTex");
++    g_u_textured = glGetUniformLocation(g_shader, "uTextured");
++    g_u_shade = glGetUniformLocation(g_shader, "uShade");
++    g_u_usealpha = glGetUniformLocation(g_shader, "uUseAlpha");
++    g_u_ignoretexa = glGetUniformLocation(g_shader, "uIgnoreTexA");
++    g_u_offset = glGetUniformLocation(g_shader, "uOffset");
++    g_u_flipu = glGetUniformLocation(g_shader, "uFlipU");
++    g_u_flipv = glGetUniformLocation(g_shader, "uFlipV");
++    g_u_alphatest = glGetUniformLocation(g_shader, "uAlphaTest");
+ 
+     /* Create VAO/VBO */
+     glGenVertexArrays(1, &g_vao);
+@@ -109,30 +533,46 @@
+     glBindVertexArray(g_vao);
+     glBindBuffer(GL_ARRAY_BUFFER, g_vbo);
+ 
+-    /* Vertex layout: PVR2RenderVertex = { x,y,z, u,v, r,g,b,a } */
+-    /* Position (vec3) at location 0, offset 0 */
++    /* Vertex layout: PVR2RenderVertex = { x,y,z, u,v, r,g,b,a, mat } */
+     glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE,
+         sizeof(PVR2RenderVertex), (void*)0);
+     glEnableVertexAttribArray(0);
+ 
+-    /* UV (vec2) at location 1, offset 12 */
+     glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE,
+         sizeof(PVR2RenderVertex), (void*)(3 * sizeof(float)));
+     glEnableVertexAttribArray(1);
+ 
+-    /* Color (vec4) at location 2, offset 20 */
+     glVertexAttribPointer(2, 4, GL_FLOAT, GL_FALSE,
+         sizeof(PVR2RenderVertex), (void*)(5 * sizeof(float)));
+     glEnableVertexAttribArray(2);
+ 
++    glVertexAttribPointer(3, 3, GL_FLOAT, GL_FALSE,
++        sizeof(PVR2RenderVertex), (void*)(9 * sizeof(float)));
++    glEnableVertexAttribArray(3);
++
+     glBindVertexArray(0);
+ 
++    /* 1x1 white placeholder texture for untextured draws */
++    {
++        static const uint8_t white[4] = { 255, 255, 255, 255 };
++        glGenTextures(1, &g_white_tex);
++        glBindTexture(GL_TEXTURE_2D, g_white_tex);
++        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 1, 1, 0,
++                     GL_RGBA, GL_UNSIGNED_BYTE, white);
++        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
++        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
++    }
++    tex_cache_init();
++    memset(g_mat_stamp, 0, sizeof(g_mat_stamp));
++
+     /* Initial GL state */
+     glViewport(0, 0, width, height);
+     glClearColor(0.0f, 0.0f, 0.1f, 1.0f);
+     glDisable(GL_CULL_FACE);
++    glEnable(GL_BLEND);
+     glEnable(GL_DEPTH_TEST);
+-    glDepthFunc(GL_LEQUAL);
++    glClearDepth(0.0);
++    glDepthFunc(GL_GEQUAL);
+ 
+     printf("[PVR2] Renderer initialized (%dx%d)\n", width, height);
+     return 0;
+@@ -305,11 +745,124 @@
+     return 0;
+ }
+ 
++static GLint g_last_tex = -1, g_last_textured = -1, g_last_shade = -1;
++static GLint g_last_usealpha = -1, g_last_ignoretexa = -1, g_last_offset = -1;
++static GLint g_last_flipu = -1, g_last_flipv = -1;
++static GLint g_last_cull = -1, g_last_zfunc = -1, g_last_zwrite = -1;
++static GLfloat g_last_alphatest = -2.0f;
++
++static const GLenum k_zfunc[8] = {
++    GL_NEVER, GL_LESS, GL_EQUAL, GL_LEQUAL,
++    GL_GREATER, GL_NOTEQUAL, GL_GEQUAL, GL_ALWAYS
++};
++/* Hardware CullMode (after the same ^1 compensation Flycast applies for its
++ * flipped Y) -> GL face to cull. */
++static const GLenum k_cull[4] = { GL_NONE, GL_NONE, GL_BACK, GL_FRONT };
++static const GLenum k_srcblend[8] = {
++    GL_ZERO, GL_ONE, GL_DST_COLOR, GL_ONE_MINUS_DST_COLOR,
++    GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_DST_ALPHA, GL_ONE_MINUS_DST_ALPHA
++};
++static const GLenum k_dstblend[8] = {
++    GL_ZERO, GL_ONE, GL_SRC_COLOR, GL_ONE_MINUS_SRC_COLOR,
++    GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_DST_ALPHA, GL_ONE_MINUS_DST_ALPHA
++};
++static GLint g_last_srcblend = -1, g_last_dstblend = -1;
++
++static void set_material_state(const PVR2Material *m, int mat_idx, int list, float alphatest) {
++    int textured = (m && m->textured) ? 1 : 0;
++    /* ISP state: culling, depth comparison, depth write. */
++    uint32_t isp = m ? m->isp : 0x90000000u;
++    GLint cull = (GLint)k_cull[(isp >> 27) & 3];
++    GLint zf = k_zfunc[(isp >> 29) & 7];
++    GLint zwrite = ((isp >> 26) & 1) ? 0 : 1;
++    if (list == PVR2_LIST_PUNCHTHRU) zwrite = 1;
++    if (list == PVR2_LIST_TRANS) zwrite = 0;
++    if (cull != g_last_cull) {
++        if (cull == GL_NONE) glDisable(GL_CULL_FACE);
++        else { glEnable(GL_CULL_FACE); glCullFace(cull); }
++        g_last_cull = cull;
++    }
++    if (zf != g_last_zfunc) {
++        glDepthFunc(zf);
++        g_last_zfunc = zf;
++    }
++    if (zwrite != g_last_zwrite) {
++        glDepthMask(zwrite ? GL_TRUE : GL_FALSE);
++        g_last_zwrite = zwrite;
++    }
++    GLuint tex = textured ? material_texture(m, mat_idx) : g_white_tex;
++    if (!tex) { textured = 0; tex = g_white_tex; }
++
++    if ((GLint)tex != g_last_tex) {
++        glBindTexture(GL_TEXTURE_2D, tex);
++        g_last_tex = (GLint)tex;
++    }
++    if (textured != g_last_textured) {
++        glUniform1i(g_u_textured, textured);
++        g_last_textured = textured;
++    }
++    uint32_t tsp = m ? m->tsp : 0;
++    GLint shade = textured ? (GLint)((tsp >> 6) & 3) : 0;
++    if (shade != g_last_shade) {
++        glUniform1i(g_u_shade, shade);
++        g_last_shade = shade;
++    }
++    GLint usealpha = textured ? (GLint)((tsp >> 20) & 1) : 0;
++    if (usealpha != g_last_usealpha) {
++        glUniform1i(g_u_usealpha, usealpha);
++        g_last_usealpha = usealpha;
++    }
++    GLint ignoretexa = textured ? (GLint)((tsp >> 19) & 1) : 0;
++    if (ignoretexa != g_last_ignoretexa) {
++        glUniform1i(g_u_ignoretexa, ignoretexa);
++        g_last_ignoretexa = ignoretexa;
++    }
++    GLint offset = (textured && m) ? (GLint)((m->pcw >> 2) & 1) : 0;
++    if (offset != g_last_offset) {
++        glUniform1i(g_u_offset, offset);
++        g_last_offset = offset;
++    }
++    {
++        /* Flycast enables blending for every list and takes the factors from
++         * the polygon's TSP; opaque polys use ONE/ZERO, while text glyphs in
++         * the opaque list use SRC_ALPHA/ONE_MINUS_SRC_ALPHA. */
++        GLint sb = (GLint)k_srcblend[(tsp >> 29) & 7];
++        GLint db = (GLint)k_dstblend[(tsp >> 26) & 7];
++        if (sb != g_last_srcblend || db != g_last_dstblend) {
++            glBlendFunc(sb, db);
++            g_last_srcblend = sb;
++            g_last_dstblend = db;
++        }
++    }
++    GLint flipv = textured ? (GLint)((tsp >> 17) & 1) : 0;
++    GLint flipu = textured ? (GLint)((tsp >> 18) & 1) : 0;
++    if (flipu != g_last_flipu) {
++        glUniform1i(g_u_flipu, flipu);
++        g_last_flipu = flipu;
++    }
++    if (flipv != g_last_flipv) {
++        glUniform1i(g_u_flipv, flipv);
++        g_last_flipv = flipv;
++    }
++    if (alphatest != g_last_alphatest) {
++        glUniform1f(g_u_alphatest, alphatest);
++        g_last_alphatest = alphatest;
++    }
++    (void)list;
++}
++
+ void pvr2_render_frame(void) {
++    g_frame_stamp++;
++    if (!g_frame_stamp) {
++        g_frame_stamp = 1;
++        memset(g_mat_stamp, 0, sizeof(g_mat_stamp));
++    }
+     glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+ 
+     glUseProgram(g_shader);
+     glUniform2f(g_uniform_screen_size, (float)g_width, (float)g_height);
++    glActiveTexture(GL_TEXTURE0);
++    glUniform1i(g_u_tex, 0);
+ 
+     glBindVertexArray(g_vao);
+     /* Bind our own buffer before uploading into it. A vertex array object
+@@ -320,6 +873,16 @@
+      * the driver walks off the end of it. */
+     glBindBuffer(GL_ARRAY_BUFFER, g_vbo);
+ 
++    g_last_tex = -1; g_last_textured = -1; g_last_shade = -1;
++    g_last_usealpha = -1; g_last_ignoretexa = -1; g_last_offset = -1;
++    g_last_flipu = -1; g_last_flipv = -1;
++    g_last_cull = -1; g_last_zfunc = -1; g_last_zwrite = -1;
++    g_last_srcblend = -1; g_last_dstblend = -1;
++    g_last_alphatest = -2.0f;
++    glDisable(GL_CULL_FACE);
++
++    float pt_ref = (float)(dc_hw_pvr_reg(0x005F811C) & 0xFF) / 255.0f;
++
+     /* Draw lists in order: opaque → punch-through → translucent */
+     int draw_order[] = {
+         PVR2_LIST_OPAQUE,
+@@ -328,7 +891,8 @@
+     };
+ 
+     for (int i = 0; i < 3; i++) {
+-        const PVR2TriList *list = pvr2_ta_get_list(draw_order[i]);
++        int list_type = draw_order[i];
++        const PVR2TriList *list = pvr2_ta_get_list(list_type);
+         if (!list || list->count == 0) continue;
+ 
+         /* Upload vertex data */
+@@ -337,16 +901,25 @@
+                      list->vertices, GL_STREAM_DRAW);
+ 
+         /* Blending for translucent list */
+-        if (draw_order[i] == PVR2_LIST_TRANS) {
+-            glEnable(GL_BLEND);
+-            glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+-            glDepthMask(GL_FALSE);
+-        } else {
+-            glDisable(GL_BLEND);
+-            glDepthMask(GL_TRUE);
+-        }
++        glEnable(GL_BLEND);
+ 
+-        glDrawArrays(GL_TRIANGLES, 0, list->count);
++        float alphatest = (list_type == PVR2_LIST_PUNCHTHRU) ? pt_ref : -1.0f;
++        if (alphatest == 0.0f) alphatest = -1.0f;
++
++        int total = list->count;
++        int start = 0;
++        while (start + 3 <= total) {
++            int mat_idx = list->vertices[start].mat;
++            int end = start + 3;
++            while (end + 3 <= total && list->vertices[end].mat == mat_idx &&
++                   list->vertices[end + 1].mat == mat_idx &&
++                   list->vertices[end + 2].mat == mat_idx)
++                end += 3;
++            const PVR2Material *m = pvr2_ta_get_material(mat_idx);
++            set_material_state(m, mat_idx, list_type, alphatest);
++            glDrawArrays(GL_TRIANGLES, start, end - start);
++            start = end;
++        }
+     }
+ 
+     /* Reset state */
+--- a/include/hal/dc_hardware.h
++++ b/include/hal/dc_hardware.h
+@@ -165,6 +165,11 @@
+ 
+ /* Hardware register read/write */
+ uint32_t dc_hw_read32(DCHardware *hw, uint32_t addr);
++
++/* Raw PVR register / palette RAM view for the renderer (texture decode needs
++ * the palette and TEXT_CONTROL / PAL_RAM_CTRL / PT_ALPHA_REF). */
++uint32_t dc_hw_pvr_reg(uint32_t addr);
++const uint32_t *dc_hw_palette_ram(void);
+ void dc_hw_write32(DCHardware *hw, uint32_t addr, uint32_t val);
+ 
+ /* GPU operations */
+--- a/src/hal/dc_hardware.c
++++ b/src/hal/dc_hardware.c
+@@ -452,15 +452,41 @@
+          * buffer. */
+         { static const char *shot = NULL; static long want = 0; static long n = 0;
+           static int checked = 0;
++          static long mframes[32]; static char mpaths[32][256]; static int mcount = -1;
+           if (!checked) {
+               checked = 1;
+               shot = getenv("DCRECOMP_SCREENSHOT");
+               const char *w = getenv("DCRECOMP_SCREENSHOT_FRAME");
+               want = w ? atol(w) : 1;
+           }
+-          if (shot && ++n == want) {
++          if (mcount < 0) {
++              mcount = 0;
++              const char *ms = getenv("DCRECOMP_SHOTS");
++              if (ms) {
++                  char tmp[2048];
++                  snprintf(tmp, sizeof tmp, "%s", ms);
++                  char *save = NULL;
++                  for (char *tok = strtok_r(tmp, ",", &save); tok && mcount < 32;
++                       tok = strtok_r(NULL, ",", &save)) {
++                      char *c = strchr(tok, ':');
++                      if (!c) continue;
++                      *c = 0;
++                      mframes[mcount] = atol(tok);
++                      snprintf(mpaths[mcount], sizeof mpaths[mcount], "%s", c + 1);
++                      mcount++;
++                  }
++              }
++          }
++          n++;
++          if (shot && n == want) {
+               pvr2_screenshot(shot);
+               shot = NULL;
++          }
++          for (int mi = 0; mi < mcount; mi++) {
++              if (mframes[mi] == n) {
++                  pvr2_screenshot(mpaths[mi]);
++                  mframes[mi] = -1;
++              }
+           } }
+         platform_swap_buffers();
+         pvr2_ta_reset();
+@@ -1402,6 +1428,20 @@
+     return 0;
+ }
+ 
++uint32_t dc_hw_pvr_reg(uint32_t addr) {
++    DCHardware *hw = sh4_get_hardware();
++    if (!hw) return 0;
++    if (addr >= 0x005F6800 && addr < 0x005FA000)
++        return hw->hw_regs[hw_reg_idx(addr)];
++    return 0;
++}
++
++const uint32_t *dc_hw_palette_ram(void) {
++    DCHardware *hw = sh4_get_hardware();
++    if (!hw) return NULL;
++    return &hw->hw_regs[hw_reg_idx(PVR_PALETTE_BASE)];
++}
++
+ /* For the heartbeat: how much work the sound processor has done. */
+ uint64_t dc_aica_arm_instructions(void) { return arm7_instruction_count(&g_arm7); }
+ 

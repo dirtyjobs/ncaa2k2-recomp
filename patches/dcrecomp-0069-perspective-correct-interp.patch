@@ -1,0 +1,48 @@
+--- a/src/hal/pvr2_render.c
++++ b/src/hal/pvr2_render.c
+@@ -63,9 +63,21 @@
+     "void main() {\n"
+     "    float x = (aPos.x / uScreenSize.x) * 2.0 - 1.0;\n"
+     "    float y = 1.0 - (aPos.y / uScreenSize.y) * 2.0;\n"
++    /* 0069: perspective-correct interpolation. The DC supplies screen-space
++     * x,y and z = 1/w; the PowerVR2 interpolates UVs/colours weighted by that
++     * 1/w (Flycast does the same with gl_Position.w = 1/z, its DIV_POS_Z == 1
++     * "NativeDepthInterpolation" path, the desktop default). Leaving
++     * gl_Position.w = 1 made GL interpolate affinely: straight painted yard
++     * lines bent at the shared edge of each quad's two triangles and swung
++     * with the camera, and oblique quads (field apron, end-zone paint,
++     * coin-toss field) stretched and smeared. Multiply xy and the GL depth by
++     * w so the screen position is unchanged while GL perspective division
++     * restores the hardware weighting. */
++    "    float zc = max(aPos.z, 1e-5);\n"
++    "    float pw = 1.0 / zc;\n"
+     "    float w = 100000.0 * max(aPos.z, 0.0);\n"
+     "    float z = clamp(log2(1.0 + w) / 34.0, 0.0, 1.0);\n"
+-    "    gl_Position = vec4(x, y, z, 1.0);\n"
++    "    gl_Position = vec4(x * pw, y * pw, z * pw, pw);\n"
+     "    vUV = aUV;\n"
+     "    vColor = aColor;\n"
+     "    vOffset = aOffset;\n"
+@@ -129,9 +141,21 @@
+     "void main() {\n"
+     "    float x = (aPos.x / uScreenSize.x) * 2.0 - 1.0;\n"
+     "    float y = 1.0 - (aPos.y / uScreenSize.y) * 2.0;\n"
++    /* 0069: perspective-correct interpolation. The DC supplies screen-space
++     * x,y and z = 1/w; the PowerVR2 interpolates UVs/colours weighted by that
++     * 1/w (Flycast does the same with gl_Position.w = 1/z, its DIV_POS_Z == 1
++     * "NativeDepthInterpolation" path, the desktop default). Leaving
++     * gl_Position.w = 1 made GL interpolate affinely: straight painted yard
++     * lines bent at the shared edge of each quad's two triangles and swung
++     * with the camera, and oblique quads (field apron, end-zone paint,
++     * coin-toss field) stretched and smeared. Multiply xy and the GL depth by
++     * w so the screen position is unchanged while GL perspective division
++     * restores the hardware weighting. */
++    "    float zc = max(aPos.z, 1e-5);\n"
++    "    float pw = 1.0 / zc;\n"
+     "    float w = 100000.0 * max(aPos.z, 0.0);\n"
+     "    float z = clamp(log2(1.0 + w) / 34.0, 0.0, 1.0);\n"
+-    "    gl_Position = vec4(x, y, z, 1.0);\n"
++    "    gl_Position = vec4(x * pw, y * pw, z * pw, pw);\n"
+     "}\n";
+ static const char *mv_frag_shader_src =
+     "#version 330 core\n"

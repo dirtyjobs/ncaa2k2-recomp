@@ -1,0 +1,66 @@
+--- a/src/platform/platform_sdl2.c
++++ b/src/platform/platform_sdl2.c
+@@ -344,9 +344,17 @@
+ }
+ 
+ uint64_t platform_get_ticks_us(void) {
++    /* P451: (counter * 1000000) overflows uint64 once the performance counter
++     * (nanoseconds since boot on Linux) passes 2^64/1e6 ns, i.e. about 5h7m of
++     * uptime, and the value wraps back to ~0. Every sh4_now_us() reader then
++     * sees the clock step backwards (the AICA ARM7 budget underflowed to
++     * -5.1e10 instructions and the sound processor stopped for hours, which
++     * froze the game). Split the conversion so nothing can overflow. */
+     static Uint64 freq;
+     if (!freq) freq = SDL_GetPerformanceFrequency();
+-    return (uint64_t)((SDL_GetPerformanceCounter() * 1000000) / freq);
++    Uint64 c = SDL_GetPerformanceCounter();
++    if (!freq) return 0;
++    return (c / freq) * 1000000u + ((c % freq) * 1000000u) / freq;
+ }
+ 
+ void platform_sleep_ms(uint32_t ms) {
+--- a/src/hal/dc_hardware.c
++++ b/src/hal/dc_hardware.c
+@@ -1733,6 +1733,7 @@
+             g_arm7_wired = true;
+         }
+         arm7_set_reset(&g_arm7, false);
++        printf("[A7REL] released, instrs now=%llu\n", (unsigned long long)g_arm7.instructions);
+         /* Let the driver boot while it would on hardware. The SH-4's own code
+          * spends ~2M loop iterations (~20 ms) here before it touches sound RAM
+          * again, and real hardware runs the ARM7 through those milliseconds.
+@@ -1758,6 +1759,7 @@
+         sh4_aica_arm_released();
+     } else if (off == AICA_ARM_RESET_OFF && (val & 1)) {
+         arm7_set_reset(&g_arm7, true);
++        printf("[A7RST] held in reset, instrs=%llu\n", (unsigned long long)g_arm7.instructions);
+     } else if (off == AICA_SCIRE) {
+         static int acks;
+         if (getenv("DCRECOMP_ARM7") && acks < 8) {
+@@ -2394,10 +2396,25 @@
+                       if (maxdebt < 1) maxdebt = ARM7_MAX_DEBT; }
+         /* microseconds so a virtual clock (5 us per poll) still feeds the
+          * ARM7 at its full rate instead of in 1 ms chunks */
+-        arm_debt += (int64_t)(now_us - arm_last_us) * (int64_t)hz / 1000000;
++        { /* P451: a clock that steps backwards must not drive the debt negative */
++          int64_t dt_us = (int64_t)now_us - (int64_t)arm_last_us;
++          if (dt_us < 0) dt_us = 0;
++          arm_debt += dt_us * (int64_t)hz / 1000000;
++        }
+         arm_last_us = now_us;
+         if (arm_debt > maxdebt) arm_debt = maxdebt;
++        if (arm_debt < 0) arm_debt = 0;
+         int burst = arm_debt > maxburst ? maxburst : (int)arm_debt;
++        if (burst <= 0 && g_arm7.running) {
++            static uint64_t warn_ms;
++            if (now >= warn_ms) {
++                warn_ms = now + 1000;
++                printf("[A7STALL] debt=%lld now_us=%llu last_us=%llu burst=%d running=%d hz=%d\n",
++                       (long long)arm_debt, (unsigned long long)now_us,
++                       (unsigned long long)arm_last_us, burst, (int)g_arm7.running, hz);
++                fflush(stdout);
++            }
++        }
+         if (burst > 0) {
+             g_in_arm7 = 1;
+             arm7_run(&g_arm7, burst);

@@ -1,0 +1,53 @@
+--- a/src/hal/pvr2_render.c
++++ b/src/hal/pvr2_render.c
+@@ -504,7 +504,7 @@
+     uint64_t sig;
+     GLuint tex;
+     int w, h;
+-    int filter, clampu, clampv, flipu, flipv;
++    int filter, mip, clampu, clampv, flipu, flipv;
+ } TexEntry;
+ 
+ #define TEX_CACHE_SIZE 2048
+@@ -563,21 +563,37 @@
+         glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, ti.w, ti.h, 0,
+                      GL_RGBA, GL_UNSIGNED_BYTE, rgba);
+         free(rgba);
++        if (ti.mip) glGenerateMipmap(GL_TEXTURE_2D);
+         e->sig = sig; e->w = ti.w; e->h = ti.h;
+         e->filter = -1;
+     }
+ 
+     int filter = (int)((m->tsp >> 13) & 3);
++    int mipmapped = (int)((m->tcw >> 31) & 1);
+     int clampv = (int)((m->tsp >> 15) & 1);
+     int clampu = (int)((m->tsp >> 16) & 1);
+     int flipv = (int)((m->tsp >> 17) & 1);
+     int flipu = (int)((m->tsp >> 18) & 1);
+-    if (e->filter != filter) {
++    if (e->filter != filter || e->mip != mipmapped) {
+         glBindTexture(GL_TEXTURE_2D, e->tex);
+-        GLint f = (filter == 0) ? GL_NEAREST : GL_LINEAR;
+-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, f);
+-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, f);
++        /* Flycast: flag-bit 0 nearest; otherwise bilinear, with mip levels when
++         * TCW.MipMapped (punch-through excluded there; harmless to keep). */
++        GLint mag = (filter == 0) ? GL_NEAREST : GL_LINEAR;
++        GLint min = (filter == 0) ? GL_NEAREST
++                    : (mipmapped ? GL_LINEAR_MIPMAP_NEAREST : GL_LINEAR);
++        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, min);
++        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, mag);
++        static const float lod_bias[16] = {
++            0.f, -4.f, -2.f, -1.f, 0.f, 0.f, 0.f, 0.f,
++            0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f
++        };
++        if (mipmapped)
++            glTexParameterf(GL_TEXTURE_2D, GL_TEXTURE_LOD_BIAS,
++                            lod_bias[(m->tsp >> 8) & 0xF]);
++        else
++            glTexParameterf(GL_TEXTURE_2D, GL_TEXTURE_LOD_BIAS, 0.0f);
+         e->filter = filter;
++        e->mip = mipmapped;
+     }
+     /* Flycast SetTextureRepeatMode: clamp wins; otherwise FlipU/V selects
+      * mirrored repeat (hardware flips the coordinate, not the image). */

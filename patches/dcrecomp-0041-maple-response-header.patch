@@ -1,0 +1,20 @@
+--- a/src/hal/dc_hardware.c
++++ b/src/hal/dc_hardware.c
+@@ -1718,9 +1718,14 @@
+                        bus, command, port, reci, resp[0], header_2);
+             }
+ 
+-            /* Maple response: byte0=response_code, byte1=src, byte2=dst, byte3=len_words */
+-            uint32_t src_addr = reci;
+-            uint32_t dst_addr = (frame_header >> 16) & 0xFF;
++            /* Maple response header: byte0=response_code, byte1=sender (echo of the
++             * request sender field), byte2=recipient | attached-devices bits (0x01 =
++             * device in slot 1), byte3=len_words. Flycast RawDma order:
++             * (resp) | (send << 8) | ((reci | attach) << 16) | (len << 24). */
++            uint32_t src_addr = (frame_header >> 16) & 0xFF;
++            uint32_t dst_addr = reci;
++            if ((reci & 0x20) && (port < 4) && hw->controller_connected[port])
++                dst_addr |= 0x01u;
+             uint8_t *resp_bytes = (uint8_t *)resp;
+             uint8_t *in_bytes = (uint8_t *)p_data;
+ 

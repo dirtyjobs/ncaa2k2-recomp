@@ -1,0 +1,20 @@
+--- a/src/hal/dc_bios.c
++++ b/src/hal/dc_bios.c
+@@ -385,7 +385,7 @@
+         uint32_t fad   = p[0] & 0xFFFFFFu;
+         uint32_t count = p[1];
+         uint32_t dest  = p[2];
+-        if (logged < 16) {
++        if (logged < 16 || getenv("DCRECOMP_GDLOG")) {
+             logged++;
+             printf("[BIOS] gdrom read: fad %u x%u -> 0x%08X\n", fad, count, dest);
+         }
+@@ -481,7 +481,7 @@
+     case 0: {   /* ReqCmd(cmd, param) -> request id, 0 on refusal */
+         uint32_t cmd = cpu->r[4], param = cpu->r[5];
+         static int reqlog = 0;
+-        if (reqlog < 16) {
++        if (reqlog < 16 || getenv("DCRECOMP_GDLOG")) {
+             reqlog++;
+             printf("[BIOS] gdrom ReqCmd cmd=%u param=0x%08X\n", cmd, param);
+         }

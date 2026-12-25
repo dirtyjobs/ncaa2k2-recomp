@@ -1,0 +1,20 @@
+--- a/src/hal/arm7.c
++++ b/src/hal/arm7.c
+@@ -452,8 +452,15 @@
+             cpu->r[rn] = writeback;
+ 
+         if (load && (list & 0x8000)) {
+-            if (use_user)                       /* LDM ^ with r15: mode return */
+-                cpu->cpsr = cpu->spsr;
++            if (use_user) {                     /* LDM ^ with r15: mode return */
++                /* Switch the register bank along with the CPSR. Without the
++                 * mode switch the old bank's r8-r14 stay visible, so e.g. a
++                 * FIQ handler's `ldm sp!, {pc}^` leaves r14 = FIQ lr: the
++                 * caller then runs `moveq pc, lr` into a self-loop. */
++                uint32_t newpsr = cpu->spsr;
++                set_mode(cpu, newpsr & 0x1F);
++                cpu->cpsr = newpsr;
++            }
+             return;                             /* r15 came from memory */
+         }
+         cpu->r[15] = addr + 4;

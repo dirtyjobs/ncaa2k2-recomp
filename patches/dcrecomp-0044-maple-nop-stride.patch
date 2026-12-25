@@ -1,0 +1,18 @@
+--- a/src/hal/dc_hardware.c
++++ b/src/hal/dc_hardware.c
+@@ -1886,8 +1983,13 @@
+         }
+         /* else: NOP, Reset, SDCKB - just skip */
+ 
+-        /* Advance to next descriptor */
+-        addr += 8 + plen * 4;
++        /* Advance to next descriptor. Flycast: a MP_Start packet is
++         * (2 + plen) words (header pair + frame); every other op (NOP,
++         * SDCKB occupy/cancel, reset, unknown) is a single 4-byte word.
++         * The driver fills unused slots with header 0x0700 (op 7 = NOP), so
++         * stepping those by the full header+frame size desynchronised the
++         * walk and skipped the real packets queued after them. */
++        addr += (maple_op == 0) ? (8 + plen * 4) : 4;
+     }
+ }
+ 

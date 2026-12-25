@@ -1,0 +1,15 @@
+--- a/src/hal/dc_hardware.c
++++ b/src/hal/dc_hardware.c
+@@ -153,6 +155,12 @@ uint32_t dc_hw_read32(DCHardware *hw, uint32_t addr) {
+     case PVR_FB_ADDR2:
+         return hw->pvr_fb_addr2;
+ 
++    case 0x005F689C: /* SB_SBREV - system bus revision (Flycast: 0x0B).
++                      * The BIOS/SDK reads the low byte to decide how many
++                      * controller ports exist: > 1 means four. Returning 0
++                      * left port D disabled. */
++        return 0x0000000Bu;
++
+     case 0x005F688C: { /* SB_FFST - FIFO Status (always report empty/ready) */
+         static int ffst_log = 0;
+         if (ffst_log < 3) { ffst_log++; printf("[FFST] returning 0\n"); }

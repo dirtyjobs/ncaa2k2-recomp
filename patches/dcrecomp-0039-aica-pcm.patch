@@ -1,0 +1,753 @@
+--- a/src/hal/dc_hardware.c
++++ b/src/hal/dc_hardware.c
+@@ -14,6 +14,7 @@
+ #include <stdlib.h>
+ #include <string.h>
+ #include <stdio.h>
++#include <math.h>
+ 
+ /* Internal hardware state */
+ struct DCHardware {
+@@ -803,6 +804,615 @@
+     return &g_aica_regs[(off & (AICA_REG_SIZE - 1)) / 4];
+ }
+ 
++/* ---- AICA PCM channels + mixer ------------------------------------------
++ * The ARM7 sound driver programs 64 PCM channels at 0x0000-0x1FFF (0x80
++ * bytes each; a 16-bit register sits in the low half of its 32-bit slot)
++ * and keys them with bit 15 of a block's first word. Channel playback,
++ * envelopes and mixing follow Flycast's sgc_if.cpp: 16-bit/8-bit PCM, 4-bit
++ * Yamaha ADPCM, 4-bit ADPCM long stream and noise, AEG attack/decay/release,
++ * pitch LFO, first-order FEG low-pass, per-channel level/pan attenuation and
++ * the common MVOL / Mono / DAC18B output stage. Samples run off the wall
++ * clock at 44.1 kHz and are pushed to the platform audio queue.
++ */
++#define AICA_CHANNELS   64
++#define AICA_CH_STRIDE  32          /* 0x80 bytes = 32 32-bit slots */
++#define AICA_RAM_MASK   0x1FFFFFu
++
++static int32_t  g_aica_volume_lut[16];
++static int32_t  g_aica_tl_lut[256];
++static uint32_t g_aica_aeg_att_sps[64];
++static uint32_t g_aica_aeg_dsr_sps[64];
++static uint32_t g_aica_feg_sps[64];
++static int32_t  g_aica_plfo_scales[8][256];
++static int      g_aica_lut_ready;
++
++static const uint32_t g_aica_send_level[16] = {
++    255, 14 << 3, 13 << 3, 12 << 3, 11 << 3, 10 << 3, 9 << 3, 8 << 3,
++    7 << 3, 6 << 3, 5 << 3, 4 << 3, 3 << 3, 2 << 3, 1 << 3, 0 << 3
++};
++static const double g_aica_aeg_attack_time[64] = {
++    -1,-1,8100.0,6900.0,6000.0,4800.0,4000.0,3400.0,3000.0,2400.0,2000.0,1700.0,1500.0,
++    1200.0,1000.0,860.0,760.0,600.0,500.0,430.0,380.0,300.0,250.0,220.0,190.0,150.0,130.0,110.0,95.0,
++    76.0,63.0,55.0,47.0,38.0,31.0,27.0,24.0,19.0,15.0,13.0,12.0,9.4,7.9,6.8,6.0,4.7,3.8,3.4,3.0,2.4,
++    2.0,1.8,1.6,1.3,1.1,0.93,0.85,0.65,0.53,0.44,0.40,0.35,0.0,0.0
++};
++static const double g_aica_aeg_dsr_time[64] = {
++    -1,-1,118200.0,101300.0,88600.0,70900.0,59100.0,50700.0,44300.0,35500.0,29600.0,25300.0,22200.0,17700.0,
++    14800.0,12700.0,11100.0,8900.0,7400.0,6300.0,5500.0,4400.0,3700.0,3200.0,2800.0,2200.0,1800.0,1600.0,1400.0,1100.0,
++    920.0,790.0,690.0,550.0,460.0,390.0,340.0,270.0,230.0,200.0,170.0,140.0,110.0,98.0,85.0,68.0,57.0,49.0,43.0,34.0,
++    28.0,25.0,22.0,18.0,14.0,12.0,11.0,8.5,7.1,6.1,5.4,4.3,3.6,3.1
++};
++static const float g_aica_plfos_scale[8] = {
++    0.f, 3.61f, 7.22f, 14.44f, 28.88f, 57.75f, 115.5f, 231.f
++};
++static const int32_t g_aica_adpcm_qs[8] = {
++    0x0e6, 0x0e6, 0x0e6, 0x0e6, 0x133, 0x199, 0x200, 0x266
++};
++static const int32_t g_aica_adpcm_scale[16] = {
++    1, 3, 5, 7, 9, 11, 13, 15,
++    -1, -3, -5, -7, -9, -11, -13, -15
++};
++static const int32_t g_aica_qtable[32] = {
++    0x0E00,0x0E80,0x0F00,0x0F80, 0x1000,0x1080,0x1100,0x1180,
++    0x1200,0x1280,0x1300,0x1380, 0x1400,0x1480,0x1500,0x1580,
++    0x1600,0x1680,0x1700,0x1780, 0x1800,0x1880,0x1900,0x1980,
++    0x1A00,0x1A80,0x1B00,0x1B80, 0x1C00,0x1D00,0x1E00,0x1F00
++};
++
++enum { AICA_EG_ATTACK = 0, AICA_EG_DECAY1 = 1, AICA_EG_DECAY2 = 2, AICA_EG_RELEASE = 3 };
++
++typedef struct {
++    int enabled;
++    uint32_t ca;
++    uint32_t step;              /* 22.10 fixed point: low 10 bits fraction */
++    uint32_t update_rate;
++    int32_t s0, s1;
++    uint32_t lsa, lea;
++    uint8_t looped;
++    int32_t last_quant, loopstart_quant, loopstart_prev;
++    int in_loop;
++    uint32_t noise_state;
++    int32_t aeg_val;            /* value << 16 */
++    int aeg_state;
++    uint32_t attack_rate, decay1_rate, decay2_value, decay2_rate, release_rate;
++    int feg_active;
++    uint32_t feg_val;
++    int feg_state;
++    int32_t feg_prev1, feg_prev2, feg_q;
++    uint32_t feg_attack, feg_decay1, feg_decay2, feg_release;
++    uint32_t lfo_counter, lfo_start, lfo_state;
++    uint32_t alfo, alfo_shft, alfows, plfows, plfos;
++    uint32_t plfo_step;
++    uint32_t dl_att, dr_att;
++} AicaChan;
++
++static AicaChan g_aica_ch[AICA_CHANNELS];
++static int g_aica_audio_init;
++
++static inline int32_t aica_clip16(int32_t v) {
++    return v < -32768 ? -32768 : (v > 32767 ? 32767 : v);
++}
++
++/* 16-bit register `word` (byte offset word*4) of channel ch, low 16 bits. */
++static inline uint32_t aica_ch16(int ch, int word) {
++    return g_aica_regs[ch * AICA_CH_STRIDE + word] & 0xFFFFu;
++}
++
++static double aica_calc_attack_steps(double t) {
++    if (t < 0) return 0;
++    if (t == 0) return 1 << 16;
++    double scnt = 44.1 * t;
++    return lround((1.0 / (1.0 - 1.0 / pow(0x280, 1.0 / scnt))) * (1 << 16));
++}
++static double aica_calc_eg_steps(double t) {
++    const double all = 1024.0 * (1 << 16) - 1.0;
++    if (t < 0) return 0;
++    if (t == 0) return all;
++    double scnt = 44.1 * t;
++    return lround(all / scnt);
++}
++
++static void aica_pcm_init(void) {
++    if (g_aica_lut_ready) return;
++    for (int i = 0; i < 16; i++)
++        g_aica_volume_lut[i] = i == 0 ? 0 : (int32_t)((1 << 15) / pow(2.0, (15 - i) / 2.0));
++    for (int i = 0; i < 256; i++)
++        g_aica_tl_lut[i] = (int32_t)((1 << 15) / pow(2.0, i / 16.0));
++    for (int i = 0; i < 64; i++) {
++        g_aica_aeg_att_sps[i] = (uint32_t)aica_calc_attack_steps(g_aica_aeg_attack_time[i]);
++        g_aica_aeg_dsr_sps[i] = (uint32_t)aica_calc_eg_steps(g_aica_aeg_dsr_time[i]);
++        g_aica_feg_sps[i] = g_aica_aeg_dsr_sps[i];
++    }
++    for (int s2 = 0; s2 < 8; s2++) {
++        float limit = g_aica_plfos_scale[s2];
++        for (int i = -128; i < 128; i++)
++            g_aica_plfo_scales[s2][i + 128] = (int32_t)((1 << 10) * powf(2.0f, limit * i / 128.0f / 1200.0f));
++    }
++    memset(g_aica_ch, 0, sizeof(g_aica_ch));
++    for (int ch = 0; ch < AICA_CHANNELS; ch++) {
++        g_aica_ch[ch].aeg_state = AICA_EG_RELEASE;
++        g_aica_ch[ch].aeg_val = 0x3FF << 16;
++        g_aica_ch[ch].plfo_step = 1 << 10;
++    }
++    g_aica_lut_ready = 1;
++}
++
++static void aica_update_loop(int ch);
++static void aica_update_aeg(int ch);
++static void aica_update_pitch(int ch);
++static void aica_update_lfo(int ch);
++static void aica_update_atts(int ch);
++static void aica_update_feg(int ch);
++
++static void aica_update_all(int ch) {
++    aica_update_loop(ch);
++    aica_update_aeg(ch);
++    aica_update_pitch(ch);
++    aica_update_lfo(ch);
++    aica_update_atts(ch);
++    aica_update_feg(ch);
++}
++
++static void aica_set_aeg_state(int ch, int state) {
++    AicaChan *c = &g_aica_ch[ch];
++    c->aeg_state = state;
++    if (state == AICA_EG_RELEASE)
++        g_aica_regs[ch * AICA_CH_STRIDE] &= ~0x4000u;   /* KYONB off */
++}
++
++static void aica_disable(int ch) {
++    AicaChan *c = &g_aica_ch[ch];
++    c->enabled = 0;
++    aica_set_aeg_state(ch, AICA_EG_RELEASE);
++    c->aeg_val = 0x3FF << 16;
++}
++
++static void aica_update_loop(int ch) {
++    g_aica_ch[ch].lsa = aica_ch16(ch, 2) & 0xFFFF;
++    g_aica_ch[ch].lea = aica_ch16(ch, 3) & 0xFFFF;
++}
++static uint32_t aica_eg_base_rate(int ch) {
++    uint32_t r5 = aica_ch16(ch, 5);
++    uint32_t r6 = aica_ch16(ch, 6);
++    int krs = (int)((r5 >> 10) & 0xF);
++    int32_t eff = 0;
++    if (krs < 0xF) {
++        eff += (int32_t)(((r6 & 0x3FF) >> 9) & 1);
++        eff += krs * 2;
++        eff += (int)(((r6 >> 11) & 0xF) ^ 8) - 8;
++    }
++    return (uint32_t)eff;
++}
++static uint32_t aica_eg_eff_rate(uint32_t base, uint32_t rate) {
++    int32_t rv = (int32_t)base + (int32_t)rate * 2;
++    if (rv < 0) rv = 0;
++    if (rv > 0x3F) rv = 0x3F;
++    return (uint32_t)rv;
++}
++static void aica_update_aeg(int ch) {
++    AicaChan *c = &g_aica_ch[ch];
++    uint32_t r4 = aica_ch16(ch, 4);
++    uint32_t r5 = aica_ch16(ch, 5);
++    uint32_t base = aica_eg_base_rate(ch);
++    c->attack_rate = g_aica_aeg_att_sps[aica_eg_eff_rate(base, r4 & 0x1F)];
++    c->decay1_rate = g_aica_aeg_dsr_sps[aica_eg_eff_rate(base, (r4 >> 6) & 0x1F)];
++    c->decay2_value = (r5 & 0x1F) << 5;                 /* DL */
++    c->decay2_rate = g_aica_aeg_dsr_sps[aica_eg_eff_rate(base, (r4 >> 11) & 0x1F)];
++    c->release_rate = g_aica_aeg_dsr_sps[aica_eg_eff_rate(base, r5 & 0x1F)];
++}
++static void aica_update_pitch(int ch) {
++    AicaChan *c = &g_aica_ch[ch];
++    uint32_t r6 = aica_ch16(ch, 6);
++    uint32_t oct = (r6 >> 11) & 0xF;
++    uint32_t ur = 1024 | (r6 & 0x3FF);
++    if (oct & 8) ur >>= (16 - oct);
++    else ur <<= oct;
++    c->update_rate = ur;
++}
++static void aica_calc_alfo(int ch) {
++    AicaChan *c = &g_aica_ch[ch];
++    uint32_t st = c->lfo_state & 0xFF;
++    uint32_t rv;
++    switch (c->alfows & 3) {
++    case 0: rv = st; break;
++    case 1: rv = (st & 0x80) ? 255 : 0; break;
++    case 2: rv = ((st & 0x7F) ^ ((st & 0x80) ? 0x7F : 0)) << 1; break;
++    default: rv = (st >> 3) ^ (st << 3) ^ (st & 0xE3); break;
++    }
++    c->alfo = (rv & 0xFF) >> c->alfo_shft;
++}
++static void aica_calc_plfo(int ch) {
++    AicaChan *c = &g_aica_ch[ch];
++    uint32_t st = c->lfo_state & 0xFF;
++    uint32_t rv;
++    switch (c->plfows & 3) {
++    case 0: rv = st; break;
++    case 1: rv = (st & 0x80) ? 255 : 0; break;
++    case 2: rv = ((st & 0x7F) ^ ((st & 0x80) ? 0x7F : 0)) << 1; break;
++    default: rv = (st >> 3) ^ (st << 3) ^ (st & 0xE3); break;
++    }
++    c->plfo_step = (uint32_t)g_aica_plfo_scales[c->plfos & 7][rv & 0xFF];
++}
++static void aica_update_lfo(int ch) {
++    AicaChan *c = &g_aica_ch[ch];
++    uint32_t r7 = aica_ch16(ch, 7);
++    uint32_t N = (r7 >> 10) & 0x1F;
++    c->alfows = (r7 >> 3) & 3;
++    c->plfows = (r7 >> 8) & 3;
++    c->plfos = (r7 >> 5) & 7;
++    c->alfo_shft = 8 - (r7 & 7);
++    {
++        int S = (int)(N >> 2), M = (int)((~N) & 3);
++        int G = 128 >> S, L = (G - 1) << 2;
++        c->lfo_start = (uint32_t)(L + G * (M + 1));
++        c->lfo_counter = c->lfo_start;
++    }
++    if ((r7 >> 15) & 1) {                 /* LFORE */
++        c->lfo_state = 0;
++        c->lfo_counter = c->lfo_start;
++    }
++    aica_calc_alfo(ch);
++    aica_calc_plfo(ch);
++}
++static void aica_update_atts(int ch) {
++    AicaChan *c = &g_aica_ch[ch];
++    uint32_t r9 = aica_ch16(ch, 9);
++    uint32_t r10 = aica_ch16(ch, 10);
++    uint32_t total_level = ((r10 >> 6) & 1) ? 0 : ((r10 >> 8) & 0xFF);  /* VOFF ? 0 : TL */
++    uint32_t disdl = (r9 >> 8) & 0xF;
++    uint32_t dipan = r9 & 0x1F;
++    uint32_t att_full = total_level + g_aica_send_level[disdl];
++    uint32_t att_pan = att_full + g_aica_send_level[(~dipan) & 0xF];
++    if (dipan & 0x10) { c->dl_att = att_full; c->dr_att = att_pan; }
++    else              { c->dl_att = att_pan;  c->dr_att = att_full; }
++}
++static void aica_update_feg(int ch) {
++    AicaChan *c = &g_aica_ch[ch];
++    uint32_t r10 = aica_ch16(ch, 10);
++    uint32_t lpoff = (r10 >> 5) & 1;
++    uint32_t flv0 = aica_ch16(ch, 11) & 0x1FFF;
++    uint32_t flv1 = aica_ch16(ch, 12) & 0x1FFF;
++    uint32_t flv2 = aica_ch16(ch, 13) & 0x1FFF;
++    uint32_t flv3 = aica_ch16(ch, 14) & 0x1FFF;
++    uint32_t flv4 = aica_ch16(ch, 15) & 0x1FFF;
++    c->feg_active = lpoff == 0 &&
++        (flv0 < 0x1FF7 || flv1 < 0x1FF7 || flv2 < 0x1FF7 || flv3 < 0x1FF7 || flv4 < 0x1FF7);
++    if (!c->feg_active) return;
++    c->feg_q = g_aica_qtable[r10 & 0x1F];
++    uint32_t base = aica_eg_base_rate(ch);
++    uint32_t r16 = aica_ch16(ch, 16);
++    uint32_t r17 = aica_ch16(ch, 17);
++    c->feg_attack = g_aica_feg_sps[aica_eg_eff_rate(base, (r16 >> 8) & 0x1F)];  /* FAR */
++    c->feg_decay1 = g_aica_feg_sps[aica_eg_eff_rate(base, r16 & 0x1F)];          /* FD1R */
++    c->feg_decay2 = g_aica_feg_sps[aica_eg_eff_rate(base, (r17 >> 8) & 0x1F)];  /* FD2R */
++    c->feg_release = g_aica_feg_sps[aica_eg_eff_rate(base, r17 & 0x1F)];         /* FRR */
++}
++
++static void aica_decode_sample(AicaChan *c, int ch, int fmt, uint32_t ca, int last);
++
++static void aica_key_on(int ch) {
++    AicaChan *c = &g_aica_ch[ch];
++    if (c->aeg_state != AICA_EG_RELEASE) return;
++    aica_update_all(ch);
++    c->enabled = 1;
++    aica_set_aeg_state(ch, AICA_EG_ATTACK);
++    c->aeg_val = 0x280 << 16;
++    if (c->feg_active) {
++        c->feg_state = AICA_EG_ATTACK;
++        c->feg_val = (aica_ch16(ch, 11) & 0x1FFF) << 16;
++        c->feg_prev1 = c->feg_prev2 = 0;
++    }
++    c->ca = 0;
++    c->step = 0;
++    c->looped = 0;
++    c->last_quant = 127;
++    c->loopstart_quant = 0;
++    c->loopstart_prev = 0;
++    c->in_loop = 0;
++    c->s0 = 0;
++    {
++        uint32_t r0 = aica_ch16(ch, 0);
++        int fmt = (r0 & 0x0400) ? -1 : (int)((r0 >> 7) & 3);
++        aica_decode_sample(c, ch, fmt, 0, 1);
++    }
++}
++static void aica_key_off(int ch) {
++    AicaChan *c = &g_aica_ch[ch];
++    if (c->aeg_state == AICA_EG_RELEASE) return;
++    aica_set_aeg_state(ch, AICA_EG_RELEASE);
++    if (c->feg_active) c->feg_state = AICA_EG_RELEASE;
++}
++
++static int32_t aica_decode_adpcm(uint32_t sample, int32_t prev, int32_t *quant) {
++    int32_t sign = 1 - 2 * (int32_t)(sample / 8);
++    uint32_t data = sample & 7;
++    int32_t rv = (*quant * g_aica_adpcm_scale[data]) >> 3;
++    if (rv > 0x7FFF) rv = 0x7FFF;
++    rv = sign * rv + prev;
++    *quant = (*quant * g_aica_adpcm_qs[data]) >> 8;
++    if (*quant < 127) *quant = 127;
++    else if (*quant > 24576) *quant = 24576;
++    return aica_clip16(rv);
++}
++
++static uint32_t aica_sa_addr(int ch) {
++    uint32_t addr = (((aica_ch16(ch, 0) & 0x7F) << 16) | (aica_ch16(ch, 1) & 0xFFFF)) & 0x1FFFFF;
++    if (((aica_ch16(ch, 0) >> 7) & 3) == 0) addr &= ~1u;
++    return addr;
++}
++
++/* Decode s0/s1 (current and next sample) at stream position ca. fmt: 0/1 PCM,
++ * 2/3 ADPCM, -1 noise (SSCTL). When last == 0 only the ADPCM state advances
++ * (PCM needs nothing). */
++static void aica_decode_sample(AicaChan *c, int ch, int fmt, uint32_t ca, int last) {
++    if (!last && fmt < 2) return;
++    const uint8_t *ram = sh4_get_aica_ram_ptr();
++    if (!ram) { c->s0 = c->s1 = 0; return; }
++    uint32_t sa = aica_sa_addr(ch);
++    uint32_t next_addr = ca + 1;
++    if (next_addr >= c->lea) next_addr = c->lsa;
++    int32_t s0 = 0, s1 = 0;
++    switch (fmt) {
++    case -1: {
++        c->noise_state = c->noise_state * 16807u + 0xbeefu;
++        s0 = (int32_t)(c->noise_state >> 16);
++        c->noise_state = c->noise_state * 16807u + 0xbeefu;
++        s1 = (int32_t)(c->noise_state >> 16);
++        break;
++    }
++    case 0: {
++        uint32_t o0 = (sa + ca * 2) & AICA_RAM_MASK;
++        uint32_t o1 = (sa + next_addr * 2) & AICA_RAM_MASK;
++        s0 = (int16_t)(ram[o0] | (ram[(o0 + 1) & AICA_RAM_MASK] << 8));
++        s1 = (int16_t)(ram[o1] | (ram[(o1 + 1) & AICA_RAM_MASK] << 8));
++        break;
++    }
++    case 1: {
++        s0 = (int8_t)ram[(sa + ca) & AICA_RAM_MASK] << 8;
++        s1 = (int8_t)ram[(sa + next_addr) & AICA_RAM_MASK] << 8;
++        break;
++    }
++    default: {  /* 2 / 3: 4-bit ADPCM */
++        uint32_t o1b = (sa + (ca >> 1)) & AICA_RAM_MASK;
++        uint32_t o2b = (sa + (next_addr >> 1)) & AICA_RAM_MASK;
++        uint32_t ad1 = (ram[o1b] >> ((ca & 1) * 4)) & 0xF;
++        uint32_t ad2 = (ram[o2b] >> ((next_addr & 1) * 4)) & 0xF;
++        int32_t q = c->last_quant;
++        if (fmt == 2 && ca == c->lsa) {
++            if (!c->in_loop) {
++                c->in_loop = 1;
++                c->loopstart_quant = q;
++                c->loopstart_prev = c->s0;
++            } else {
++                q = c->loopstart_quant;
++                c->s0 = c->loopstart_prev;
++            }
++        }
++        s0 = aica_decode_adpcm(ad1, c->s0, &q);
++        c->last_quant = q;
++        if (last) {
++            int32_t prev = s0;
++            if (fmt == 2 && next_addr == c->lsa && c->in_loop) {
++                q = c->loopstart_quant;
++                prev = c->loopstart_prev;
++            }
++            s1 = aica_decode_adpcm(ad2, prev, &q);
++        } else {
++            s1 = 0;
++        }
++        break;
++    }
++    }
++    c->s0 = s0;
++    c->s1 = s1;
++}
++
++static void aica_aeg_step(int ch) {
++    AicaChan *c = &g_aica_ch[ch];
++    switch (c->aeg_state) {
++    case AICA_EG_ATTACK:
++        if (c->attack_rate != 0) {
++            c->aeg_val -= (int32_t)((((uint64_t)c->aeg_val << 16) / c->attack_rate) + 1);
++            if ((c->aeg_val >> 16) <= 0) {
++                if (!(aica_ch16(ch, 5) & 0x4000))   /* LPSLNK */
++                    aica_set_aeg_state(ch, AICA_EG_DECAY1);
++                c->aeg_val = 0;
++            }
++        }
++        break;
++    case AICA_EG_DECAY1:
++        c->aeg_val += (int32_t)c->decay1_rate;
++        if ((uint32_t)(c->aeg_val >> 16) >= c->decay2_value)
++            aica_set_aeg_state(ch, AICA_EG_DECAY2);
++        break;
++    case AICA_EG_DECAY2:
++        c->aeg_val += (int32_t)c->decay2_rate;
++        if ((c->aeg_val >> 16) >= 0x3FF) {
++            c->aeg_val = 0x3FF << 16;
++            aica_set_aeg_state(ch, AICA_EG_RELEASE);
++        }
++        break;
++    case AICA_EG_RELEASE:
++        c->aeg_val += (int32_t)c->release_rate;
++        if ((c->aeg_val >> 16) >= 0x3FF) {
++            c->aeg_val = 0x3FF << 16;
++            aica_disable(ch);
++        }
++        break;
++    }
++}
++
++static void aica_feg_step(int ch) {
++    AicaChan *c = &g_aica_ch[ch];
++    if (!c->feg_active) return;
++    uint32_t delta, target;
++    switch (c->feg_state) {
++    case AICA_EG_ATTACK: delta = c->feg_attack;  target = aica_ch16(ch, 12) & 0x1FFF; break;
++    case AICA_EG_DECAY1: delta = c->feg_decay1;  target = aica_ch16(ch, 13) & 0x1FFF; break;
++    case AICA_EG_DECAY2: delta = c->feg_decay2;  target = aica_ch16(ch, 14) & 0x1FFF; break;
++    default:             delta = c->feg_release; target = aica_ch16(ch, 15) & 0x1FFF; break;
++    }
++    uint32_t tval = target << 16;
++    if (c->feg_val < tval) {
++        uint32_t maxd = tval - c->feg_val;
++        if (delta > maxd) delta = maxd;
++        c->feg_val += delta;
++    } else if (c->feg_val > tval) {
++        uint32_t maxd = c->feg_val - tval;
++        if (delta > maxd) delta = maxd;
++        c->feg_val -= delta;
++    } else if (c->feg_state < AICA_EG_DECAY2) {
++        c->feg_state++;
++    }
++}
++
++static void aica_step_stream(AicaChan *c, int ch, int fmt) {
++    c->step += (c->update_rate * c->plfo_step) >> 10;
++    uint32_t ip = c->step >> 10;
++    c->step &= 0x3FF;
++    while (ip > 0) {
++        ip--;
++        uint32_t ca = c->ca + 1;
++        uint32_t ca_t = ca;
++        if (fmt == 3) ca_t &= ~3u;
++        if ((aica_ch16(ch, 5) & 0x4000) && c->aeg_state == AICA_EG_ATTACK && ca >= c->lsa)
++            aica_set_aeg_state(ch, AICA_EG_DECAY1);    /* LPSLNK */
++        if (ca_t >= c->lea) {
++            c->looped = 1;
++            ca = c->lsa;
++            if (!(aica_ch16(ch, 0) & 0x0200))          /* LPCTL */
++                aica_disable(ch);
++        }
++        c->ca = ca;
++        aica_decode_sample(c, ch, fmt, ca, ip == 0);
++    }
++}
++
++static void aica_lfo_step(AicaChan *c) {
++    if (--c->lfo_counter == 0) {
++        c->lfo_counter = c->lfo_start;
++        c->lfo_state = (c->lfo_state + 1) & 0xFF;
++    }
++}
++
++static void aica_step_channel(int ch, int32_t *outl, int32_t *outr) {
++    AicaChan *c = &g_aica_ch[ch];
++    uint32_t fp = c->step & 0x3FF;
++    int32_t sample = (c->s0 * (int32_t)(1024 - fp)) >> 10;
++    sample += (c->s1 * (int32_t)fp) >> 10;
++    if (c->feg_active) {
++        uint32_t fv = c->feg_val >> 16;
++        int32_t f = (int32_t)((((fv & 0xFF) | 0x100) << 4) >> ((fv >> 8) ^ 0x1F));
++        sample = f * sample + (0x2000 - f + c->feg_q) * c->feg_prev1 - c->feg_q * c->feg_prev2;
++        sample >>= 13;
++        sample = aica_clip16(sample);
++        c->feg_prev2 = c->feg_prev1;
++        c->feg_prev1 = sample;
++    }
++    uint32_t ofsatt;
++    if ((aica_ch16(ch, 10) >> 6) & 1) ofsatt = 0;      /* VOFF */
++    else {
++        ofsatt = c->alfo + ((uint32_t)(c->aeg_val >> 16) >> 2);
++        if (ofsatt > 255) ofsatt = 255;
++    }
++    uint32_t max_att = 255 - ofsatt;
++    uint32_t dl = c->dl_att < max_att ? c->dl_att : max_att;
++    uint32_t dr = c->dr_att < max_att ? c->dr_att : max_att;
++    *outl = (sample * g_aica_tl_lut[ofsatt + dl]) >> 15;
++    *outr = (sample * g_aica_tl_lut[ofsatt + dr]) >> 15;
++    aica_aeg_step(ch);
++    aica_feg_step(ch);
++    {
++        uint32_t r0 = aica_ch16(ch, 0);
++        int fmt = (r0 & 0x0400) ? -1 : (int)((r0 >> 7) & 3);   /* SSCTL -> noise */
++        aica_step_stream(c, ch, fmt);
++    }
++    aica_lfo_step(c);
++}
++
++/* Register write hook: refresh the channel's derived state and, on a write of
++ * bit 15 of word 0 (KYONEX), run the global key-on/key-off scan. */
++static void aica_ch_reg_write(int ch, int word) {
++    switch (word) {
++    case 0: {
++        uint32_t r0 = aica_ch16(ch, 0);
++        uint32_t sa = aica_sa_addr(ch);
++        (void)sa;
++        if (r0 & 0x8000) {
++            g_aica_regs[ch * AICA_CH_STRIDE] &= ~0x8000u;     /* KYONEX self-clears */
++            for (int i = 0; i < AICA_CHANNELS; i++) {
++                if (aica_ch16(i, 0) & 0x4000) aica_key_on(i);
++                else aica_key_off(i);
++            }
++        }
++        break;
++    }
++    case 1: break;
++    case 2: case 3: aica_update_loop(ch); break;
++    case 4: aica_update_aeg(ch); break;
++    case 5: aica_update_aeg(ch); break;
++    case 6: aica_update_pitch(ch); aica_update_aeg(ch); break;
++    case 7: aica_update_lfo(ch); break;
++    case 8: aica_update_atts(ch); break;
++    case 9: aica_update_atts(ch); break;
++    case 10: aica_update_feg(ch); aica_update_atts(ch); break;
++    default: aica_update_feg(ch); break;
++    }
++}
++
++static void aica_mix(int16_t *out, int frames) {
++    for (int n = 0; n < frames; n++) {
++        int32_t mixl = 0, mixr = 0;
++        for (int ch = 0; ch < AICA_CHANNELS; ch++) {
++            if (!g_aica_ch[ch].enabled) continue;
++            int32_t l, r;
++            aica_step_channel(ch, &l, &r);
++            mixl += l;
++            mixr += r;
++        }
++        uint32_t cd0 = g_aica_regs[0x2800 / 4];
++        if ((cd0 >> 15) & 1) { mixl += mixr; mixr = mixl; }      /* Mono */
++        int32_t mvol = g_aica_volume_lut[cd0 & 0xF];
++        mixl = (int32_t)(((int64_t)mixl * mvol) >> 15);
++        mixr = (int32_t)(((int64_t)mixr * mvol) >> 15);
++        if ((cd0 >> 8) & 1) { mixl >>= 2; mixr >>= 2; }          /* DAC18B */
++        out[n * 2] = (int16_t)aica_clip16(mixl);
++        out[n * 2 + 1] = (int16_t)aica_clip16(mixr);
++    }
++}
++
++static void aica_pump_audio(void) {
++    if (!g_aica_lut_ready) return;
++    static uint64_t last_us;
++    static int64_t debt;
++    uint64_t now = platform_get_ticks_us();
++    if (!last_us) { last_us = now; return; }
++    uint64_t el = now - last_us;
++    last_us = now;
++    debt += (int64_t)el * 44100;
++    int frames = (int)(debt / 1000000);
++    debt -= (int64_t)frames * 1000000;
++    if (frames <= 0) return;
++    if (frames > 44100 / 4) frames = 44100 / 4;   /* never catch up more than 250 ms */
++
++    static FILE *dump; static int dump_tried;
++    if (!dump_tried) {
++        dump_tried = 1;
++        const char *p = getenv("DCRECOMP_AICADUMP");
++        if (p) { dump = fopen(p, "wb"); if (dump) fprintf(stderr, "[AICA] dumping PCM to %s\n", p); }
++    }
++    static int16_t buf[512 * 2];
++    int done = 0;
++    while (done < frames) {
++        int n = frames - done;
++        if (n > 512) n = 512;
++        aica_mix(buf, n);
++        if (dump) fwrite(buf, sizeof(int16_t) * 2, (size_t)n, dump);
++        platform_audio_write(buf, n);
++        done += n;
++    }
++}
++
+ /* Timer A counts the AICA's 44.1kHz sample clock - 44.1 samples per
+  * millisecond - and it does that whether or not the processor beside it is
+  * getting any work done. Driving it from the microsecond clock keeps the two
+@@ -869,6 +1479,23 @@
+     off &= AICA_REG_SIZE - 1;
+     if (off == AICA_INTREQ)
+         return aica_int_level();
++    if (off == 0x2808) {
++        /* MIDI FIFOs always report empty */
++        g_aica_regs[off / 4] |= (1u << 8) | (1u << 11);
++    } else if (off == 0x2810 || off == 0x2814) {
++        /* Common data readback: channel status (LP/EG/SGC) and current
++         * address, for the channel selected by MSLC at 0x280C. */
++        uint32_t ch = (g_aica_regs[0x280C / 4] >> 8) & 0x3F;
++        AicaChan *c = &g_aica_ch[ch];
++        if (off == 0x2810) {
++            uint32_t eg = (uint32_t)(c->aeg_val >> 16) & 0x1FFF;
++            uint32_t w = (eg & 0x1FFF) | (((uint32_t)c->aeg_state & 3) << 13) | ((uint32_t)(c->looped ? 1 : 0) << 15);
++            g_aica_regs[off / 4] = (g_aica_regs[off / 4] & 0xFFFF0000u) | w;
++            c->looped = 0;
++        } else {
++            g_aica_regs[off / 4] = (g_aica_regs[off / 4] & 0xFFFF0000u) | (c->ca & 0xFFFF);
++        }
++    }
+     return g_aica_regs[off / 4];
+ }
+ 
+@@ -913,6 +1540,8 @@
+     }
+     uint32_t prev = g_aica_regs[off / 4];
+     g_aica_regs[off / 4] = val;
++    if (off < 0x2000 && g_aica_lut_ready)
++        aica_ch_reg_write((int)(off >> 7), (int)((off & 0x7F) >> 2));
+ 
+     if (off == AICA_ARM_RESET_OFF && (prev & 1) && !(val & 1)) {
+         /* Released. The driver the game uploaded into sound RAM starts running
+@@ -1262,6 +1891,7 @@
+ void dc_aica_init(DCHardware *hw) {
+     printf("[AICA] Sound processor initialized\n");
+     hw->aica_arm_running = false;
++    aica_pcm_init();
+ }
+ 
+ void dc_aica_write_channel(DCHardware *hw, int ch, uint32_t offset, uint32_t val) {
+@@ -1317,6 +1947,7 @@
+ 
+ void dc_aica_update(DCHardware *hw) {
+     (void)hw;
++    aica_pump_audio();
+     if (!g_arm7.running)
+         return;
+ 
+--- a/include/platform/platform.h
++++ b/include/platform/platform.h
+@@ -39,4 +39,8 @@
+ /* Sleep for specified milliseconds */
+ void platform_sleep_ms(uint32_t ms);
+ 
++/* Queue mixed stereo 16-bit PCM frames (interleaved L,R) for playback.
++ * No-op when no audio device is open. */
++void platform_audio_write(const int16_t *pcm, int frames);
++
+ #endif /* PLATFORM_H */
+--- a/src/platform/platform_sdl2.c
++++ b/src/platform/platform_sdl2.c
+@@ -104,6 +104,11 @@
+ #endif
+ }
+ 
++void platform_audio_write(const int16_t *pcm, int frames) {
++    (void)pcm;
++    (void)frames;
++}
++
+ #else /* HAS_SDL2 */
+ 
+ #include <SDL.h>
+@@ -113,6 +118,7 @@
+ static SDL_Window *g_window = NULL;
+ static SDL_GLContext g_gl_context = NULL;
+ static SDL_GameController *g_pad = NULL;
++static SDL_AudioDeviceID g_audio_dev = 0;
+ static bool g_running = true;
+ 
+ int platform_init(int width, int height, const char *title) {
+@@ -145,12 +151,31 @@
+ 
+     SDL_GL_SetSwapInterval(1); /* VSync */
+ 
++    /* AICA output: 44.1 kHz stereo signed 16-bit, fed by SDL_QueueAudio. */
++    {
++        SDL_AudioSpec want, have;
++        SDL_zero(want);
++        want.freq = 44100;
++        want.format = AUDIO_S16SYS;
++        want.channels = 2;
++        want.samples = 1024;
++        g_audio_dev = SDL_OpenAudioDevice(NULL, 0, &want, &have, 0);
++        if (g_audio_dev) {
++            SDL_PauseAudioDevice(g_audio_dev, 0);
++            printf("[PLATFORM] audio device: %d Hz, %d ch, format %04X\n",
++                   have.freq, have.channels, (unsigned)have.format);
++        } else {
++            printf("[PLATFORM] audio device open failed: %s\n", SDL_GetError());
++        }
++    }
++
+     printf("[PLATFORM] SDL2 initialized: %dx%d\n", width, height);
+     return 0;
+ }
+ 
+ void platform_shutdown(void) {
+     if (g_pad) { SDL_GameControllerClose(g_pad); g_pad = NULL; }
++    if (g_audio_dev) { SDL_CloseAudioDevice(g_audio_dev); g_audio_dev = 0; }
+     if (g_gl_context) SDL_GL_DeleteContext(g_gl_context);
+     if (g_window) SDL_DestroyWindow(g_window);
+     SDL_Quit();
+@@ -292,4 +317,12 @@
+     SDL_Delay(ms);
+ }
+ 
++void platform_audio_write(const int16_t *pcm, int frames) {
++    if (!g_audio_dev) return;
++    /* If the queue has grown past ~1 s (host stalled, device paused), drop
++     * the new block instead of building up latency. */
++    if (SDL_GetQueuedAudioSize(g_audio_dev) > 44100u * 4u) return;
++    SDL_QueueAudio(g_audio_dev, pcm, (Uint32)frames * 4u);
++}
++
+ #endif /* HAS_SDL2 */

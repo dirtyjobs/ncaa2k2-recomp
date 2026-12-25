@@ -1,0 +1,137 @@
+--- a/src/recompiler/sh4_cpu.c
++++ b/src/recompiler/sh4_cpu.c
+@@ -370,6 +370,32 @@
+ static unsigned g_owed_vblanks = 0;
+ static uint32_t g_owed_ms = 0;
+ 
++/* Emulated clock (DCRECOMP_VCLOCK=1): time comes from how much the guest
++ * actually ran, not from the host clock, so the same input lands on the same
++ * guest state every run. Every sh4_poll_irq (256 memory accesses) advances it
++ * by DCRECOMP_VCLOCK_US (default 5 us, ~ the cost of 256 accesses at 200 MHz);
++ * VBlank is 16 virtual ms, TMU and G2 DMA timing read the same clock. Off by
++ * default - the wall clock keeps the port running at real-time pace. */
++static uint64_t g_vclk_us = 0;
++static int      g_vclk_on = -1;
++static uint32_t g_vclk_step_us = 5;
++
++uint64_t sh4_now_us(void) {
++    (void)sh4_now_ms();                       /* init the vclock env */
++    return g_vclk_on ? g_vclk_us : platform_get_ticks_us();
++}
++
++uint64_t sh4_now_ms(void) {
++    if (g_vclk_on < 0) {
++        const char *e = getenv("DCRECOMP_VCLOCK");
++        g_vclk_on = (e && atoi(e)) ? 1 : 0;
++        e = getenv("DCRECOMP_VCLOCK_US");
++        if (e) g_vclk_step_us = (uint32_t)strtoul(e, NULL, 0);
++    }
++    if (g_vclk_on) return g_vclk_us / 1000u;
++    return platform_get_ticks_ms();
++}
++
+ void sh4_credit_elapsed_ms(uint32_t ms) {
+     g_owed_ms += ms;
+     g_owed_vblanks += g_owed_ms / 16;
+@@ -384,6 +410,8 @@
+ 
+ void sh4_poll_irq(SH4CPU *cpu) {
+     if (!g_hardware) return;
++    (void)sh4_now_ms();                       /* init the vclock env once */
++    if (g_vclk_on) g_vclk_us += g_vclk_step_us;
+     /* ponytail: no nested interrupts. Hardware allows a handler that lowers
+      * SR.IMASK to be interrupted again; we just drop the second one, which
+      * costs a frame at worst. If a handler ever needs to wait on a later
+@@ -461,7 +489,7 @@
+               static unsigned since;
+               if (++since >= (unsigned)vpolls) { since = 0; dc_pvr_wait_vblank(g_hardware); }
+           } else {
+-          uint64_t now = platform_get_ticks_ms();
++          uint64_t now = sh4_now_ms();
+           if (g_last_vblank_ms == 0) g_last_vblank_ms = now;
+           if (now - g_last_vblank_ms >= 16) {  /* ~60Hz */
+               g_last_vblank_ms = now;
+@@ -1050,7 +1078,7 @@
+                  * timer ticks at 12.5MHz = 12500 ticks/ms. */
+                 if (idx == 3 || idx == 6 || idx == 9) {
+                     int ch = (idx == 3) ? 0 : (idx == 6) ? 1 : 2;
+-                    uint64_t now = platform_get_ticks_ms();
++                    uint64_t now = sh4_now_ms();
+                     uint64_t base = tmu_write_time_ms[ch];
+                     if (base == 0) base = now; /* first read before any write */
+                     uint64_t elapsed_ms = now - base;
+@@ -1335,7 +1363,7 @@
+                     /* Reset time base when TCNTn is written */
+                     if (idx == 3 || idx == 6 || idx == 9) {
+                         int ch = (idx == 3) ? 0 : (idx == 6) ? 1 : 2;
+-                        tmu_write_time_ms[ch] = platform_get_ticks_ms();
++                        tmu_write_time_ms[ch] = sh4_now_ms();
+                     }
+                 }
+                 return;
+--- a/include/recompiler/sh4_cpu.h
++++ b/include/recompiler/sh4_cpu.h
+@@ -233,6 +233,8 @@
+  * delivered as VBlanks from the next poll onward, one per poll, so they
+  * interleave with the game's code the way they would have. */
+ void sh4_credit_elapsed_ms(uint32_t ms);
++uint64_t sh4_now_ms(void);
++uint64_t sh4_now_us(void);
+ 
+ uint32_t sh4_get_ram_size(void);
+ uint32_t sh4_get_ram_mask(void);
+--- a/src/hal/dc_hardware.c
++++ b/src/hal/dc_hardware.c
+@@ -339,7 +339,7 @@
+  * the clock, which is the expensive part. */
+ void dc_g2_retire_finished(DCHardware *hw) {
+     if (!hw) return;
+-    uint64_t now = platform_get_ticks_ms();
++    uint64_t now = sh4_now_ms();
+     g_g2_polls++;
+     for (int i = 0; i < 5; i++) {
+         if (!g_g2_busy[i].busy || g_g2_polls < g_g2_busy[i].done_poll)
+@@ -1391,7 +1391,7 @@
+     if (!g_aica_lut_ready) return;
+     static uint64_t last_us;
+     static int64_t debt;
+-    uint64_t now = platform_get_ticks_us();
++    uint64_t now = sh4_now_us();
+     if (!last_us) { last_us = now; return; }
+     uint64_t el = now - last_us;
+     last_us = now;
+@@ -1438,7 +1438,7 @@
+     static uint64_t last_us;
+     static uint32_t frac_us;
+ 
+-    uint64_t now_us = platform_get_ticks_us();
++    uint64_t now_us = sh4_now_us();
+     if (!last_us) { last_us = now_us; return; }
+ 
+     uint64_t elapsed = now_us - last_us + frac_us;
+@@ -2174,9 +2174,10 @@
+      * that the game's tone bank load overtook it and failed, so turning on the
+      * instrumentation was enough to break the thing being instrumented.
+      * Carrying the debt lets it catch up on the next poll instead. */
+-    static uint64_t arm_last_ms;
++    static uint64_t arm_last_us;
+     static int64_t  arm_debt;
+-    if (!arm_last_ms) arm_last_ms = now;
++    uint64_t now_us = sh4_now_us();
++    if (!arm_last_us) arm_last_us = now_us;
+     {
+         /* DCRECOMP_ARM7_HZ / _BURST / _DEBT override these, for working out
+          * whether a game is racing the sound processor. */
+@@ -2188,8 +2189,10 @@
+                       if (hz < 1) hz = ARM7_HZ;
+                       if (maxburst < 1) maxburst = ARM7_MAX_BURST;
+                       if (maxdebt < 1) maxdebt = ARM7_MAX_DEBT; }
+-        arm_debt += (int64_t)(now - arm_last_ms) * (hz / 1000);
+-        arm_last_ms = now;
++        /* microseconds so a virtual clock (5 us per poll) still feeds the
++         * ARM7 at its full rate instead of in 1 ms chunks */
++        arm_debt += (int64_t)(now_us - arm_last_us) * (int64_t)hz / 1000000;
++        arm_last_us = now_us;
+         if (arm_debt > maxdebt) arm_debt = maxdebt;
+         int burst = arm_debt > maxburst ? maxburst : (int)arm_debt;
+         if (burst > 0) {

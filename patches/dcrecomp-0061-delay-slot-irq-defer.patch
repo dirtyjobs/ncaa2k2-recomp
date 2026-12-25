@@ -1,0 +1,50 @@
+--- a/src/recompiler/sh4_cpu.c
++++ b/src/recompiler/sh4_cpu.c
+@@ -503,6 +503,8 @@
+       } }
+     if (!g_irq_handler) return;
+ 
++    if (sh4_delay_slot_guard) { g_irq_masked++; return; }
++
+     /* Respect the CPU's own masking. Delivering into a critical section the
+      * game had closed leaves it re-entered halfway through its own bookkeeping,
+      * which is exactly as broken as it sounds. SR.BL blocks everything; SR.IMASK
+@@ -1009,6 +1011,7 @@
+  * interrupts, ticks the 60Hz clock and runs the sound processor. */
+ static uint32_t g_read_seq = 0;
+ uint32_t sh4_intevt_value = 0; /* INTEVT/INTEVT2 for the IRQ being delivered (host-set) */
++int sh4_delay_slot_guard = 0; /* 0061: defer IRQ delivery during a delay-slot memory read */
+ 
+ uint8_t sh4_read8(SH4CPU *cpu, uint32_t addr) {
+     if ((++g_read_seq & 0xFF) == 0) sh4_poll_irq(cpu);
+--- a/include/recompiler/sh4_cpu.h
++++ b/include/recompiler/sh4_cpu.h
+@@ -181,6 +181,7 @@
+ /* True if `addr` is stubbed; fills in the value. Used by the dispatcher. */
+ bool sh4_stubbed_function(uint32_t addr, uint32_t *value);
+ extern uint32_t sh4_intevt_value; /* INTEVT value returned to a guest ISR */
++extern int sh4_delay_slot_guard;
+ 
+ /* The sound processor has been released from reset. Published words start
+  * answering shortly afterwards - the delay is the point, see the note by the
+--- a/tools/static_recompile.py
++++ b/tools/static_recompile.py
+@@ -1310,8 +1310,16 @@
+                 delay_code, _, _, _ = self.recompile_instruction(delay_opcode, delay_pc)
+                 # 0013b delay indirect: a jsr/braf/bsrf/jmp delay
+                 # slot must not overwrite the target the branch just set
+-                if (("sh4_read" in delay_code or "sh4_fmov_load" in delay_code) and not any(k in code for k in ("jsr", "braf", "bsrf", "jmp"))):
+-                    delay_code = f"cpu->pc = 0x{delay_pc:08X}u; " + delay_code
++                if ("sh4_read" in delay_code or "sh4_fmov_load" in delay_code):
++                    if not any(k in code for k in ("jsr", "braf", "bsrf", "jmp")):
++                        delay_code = f"cpu->pc = 0x{delay_pc:08X}u; " + delay_code
++                    # 0061: defer interrupt delivery while a delay-slot memory
++                    # read polls. For an indirect branch cpu->pc already holds
++                    # the branch target, so a suspended ISR rte re-enters at
++                    # the target and drops the delay slot side effects (e.g.
++                    # the r15 post-increment), shifting the stack by 4.
++                    delay_code = ("sh4_delay_slot_guard = 1; " + delay_code +
++                                  " sh4_delay_slot_guard = 0;")
+ 
+                 # The slot can also be somewhere the program jumps to directly.
+                 # It is still this branch's delay slot - it just cannot be

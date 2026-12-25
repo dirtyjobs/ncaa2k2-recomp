@@ -1,0 +1,61 @@
+--- a/src/hal/pvr2_render.c
++++ b/src/hal/pvr2_render.c
+@@ -550,8 +550,6 @@
+ 
+     uint64_t sig = tex_sig(&ti);
+     if (!e->used || e->sig != sig || e->w != ti.w || e->h != ti.h) {
+-        uint8_t *rgba = tex_decode(&ti);
+-        if (!rgba) return 0;
+         if (!e->used) {
+             e->used = 1;
+             e->tsp = key_tsp;
+@@ -560,10 +558,45 @@
+             glGenTextures(1, &e->tex);
+         }
+         glBindTexture(GL_TEXTURE_2D, e->tex);
+-        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, ti.w, ti.h, 0,
+-                     GL_RGBA, GL_UNSIGNED_BYTE, rgba);
+-        free(rgba);
+-        if (ti.mip) glGenerateMipmap(GL_TEXTURE_2D);
++        if (ti.mip) {
++            /* 0066: authored mip levels. Flycast BaseTextureCacheData::Update + UploadToGPUGl2: a
++             * mipmapped texture carries its authored levels in VRAM - level i
++             * (2^i x 2^i) sits at addr + VQMipPoint[i] (VQ) or
++             * addr + OtherMipPoint[i]*bpp/8, and the GL level (levels-1-i)
++             * receives it. Level 0 (1x1) is pixel (1,1) of a 2x2 decode.
++             * Deriving levels with glGenerateMipmap from the top level
++             * instead throws the game's own (often team-drawn) mip content
++             * away and leaves noisy textures blurred. */
++            int levels = ti.texU + 4;
++            for (int i = 0; i < levels; i++) {
++                TexInfo lv = ti;
++                int s = 1 << i;
++                int dsize = (i == 0) ? 2 : s;
++                uint32_t off = ti.vq ? k_vq_mip[i]
++                                     : (k_other_mip[i] * (uint32_t)ti.bpp) / 8;
++                uint32_t base = ti.addr + off;
++                uint64_t need = (uint64_t)dsize * (uint64_t)dsize * (uint64_t)ti.bpp / 8
++                                + (ti.vq ? 0x800u : 0u);
++                if (base >= DC_VRAM_SIZE || need > DC_VRAM_SIZE - (ti.vq ? ti.addr : base))
++                    continue;
++                lv.w = dsize; lv.h = dsize;
++                lv.data = ti.vram + base;
++                lv.cb = ti.vram + ti.addr;
++                uint8_t *buf = tex_decode(&lv);
++                if (!buf) continue;
++                const uint8_t *src = buf;
++                if (i == 0) src = buf + (3 << 2);
++                glTexImage2D(GL_TEXTURE_2D, levels - 1 - i, GL_RGBA8, s, s, 0,
++                             GL_RGBA, GL_UNSIGNED_BYTE, src);
++                free(buf);
++            }
++        } else {
++            uint8_t *rgba = tex_decode(&ti);
++            if (!rgba) return 0;
++            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, ti.w, ti.h, 0,
++                         GL_RGBA, GL_UNSIGNED_BYTE, rgba);
++            free(rgba);
++        }
+         e->sig = sig; e->w = ti.w; e->h = ti.h;
+         e->filter = -1;
+     }

@@ -1,0 +1,25 @@
+--- a/src/hal/pvr2_render.c
++++ b/src/hal/pvr2_render.c
+@@ -606,9 +606,19 @@
+                 uint32_t off = ti.vq ? k_vq_mip[i]
+                                      : (k_other_mip[i] * (uint32_t)ti.bpp) / 8;
+                 uint32_t base = ti.addr + off;
+-                uint64_t need = (uint64_t)dsize * (uint64_t)dsize * (uint64_t)ti.bpp / 8
+-                                + (ti.vq ? 0x800u : 0u);
+-                if (base >= DC_VRAM_SIZE || need > DC_VRAM_SIZE - (ti.vq ? ti.addr : base))
++                /* 0072: VQ mip bound. A VQ level is the 0x800-byte codebook
++                 * (at ti.addr) plus one index byte per 2x2 block, not
++                 * dsize*dsize*bpp/8. The old check counted the uncompressed
++                 * size for VQ too, so a VQ+mip texture near the top of VRAM
++                 * (the 64x64 "arrows" icon sheet at 0x7FF000) had its base
++                 * level skipped; the GL texture then lacked level 0 under
++                 * GL_LINEAR_MIPMAP_NEAREST filtering, sampled incomplete as
++                 * (0,0,0,1) and drew solid black 24x12 quads. */
++                uint64_t datalen = ti.vq ? ((uint64_t)dsize * (uint64_t)dsize / 4)
++                                         : ((uint64_t)dsize * (uint64_t)dsize * (uint64_t)ti.bpp / 8);
++                if (base >= DC_VRAM_SIZE || datalen > DC_VRAM_SIZE - base)
++                    continue;
++                if (ti.vq && (uint64_t)ti.addr + 0x800u > DC_VRAM_SIZE)
+                     continue;
+                 lv.w = dsize; lv.h = dsize;
+                 lv.data = ti.vram + base;

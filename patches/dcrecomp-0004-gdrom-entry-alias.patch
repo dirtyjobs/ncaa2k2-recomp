@@ -1,0 +1,85 @@
+diff --git a/src/hal/dc_bios.c b/src/hal/dc_bios.c
+index b356e4c..f90d62b 100644
+--- a/src/hal/dc_bios.c
++++ b/src/hal/dc_bios.c
+@@ -11,6 +11,7 @@
+ #include "hal/dc_bios.h"
+ #include "hal/dc_hardware.h"
+ #include <stdio.h>
++#include <stdlib.h>
+ #include <string.h>
+ 
+ /* 128KB, the size of a Dreamcast's flash. Erased flash reads as 0xFF; starting
+@@ -276,13 +277,29 @@ static int gdc_exec(SH4CPU *cpu, uint32_t cmd, uint32_t param) {
+             }
+         }
+         return 0;
+-    default:
++    default: {
++        /* An unhandled command is where a driver ends up retrying forever, and
++         * the param pointer is usually a structure it wants filled. Show both -
++         * the numbers say what to implement. Set DCRECOMP_GDROM=1. */
++        static int dump = -1;
++        if (dump < 0) dump = getenv("DCRECOMP_GDROM") ? 1 : 0;
+         if (logged < 8) {
+             logged++;
+             printf("[BIOS] gdrom: unhandled command %u (param 0x%08X)\n", cmd, param);
+         }
++        if (dump && param) {
++            static unsigned shown = 0;
++            if (shown < 8) {
++                shown++;
++                printf("[BIOS] gdrom: cmd %u param struct:", cmd);
++                for (int i = 0; i < 8; i++)
++                    printf(" %08X", sh4_read32(cpu, param + i * 4));
++                printf("\n");
++            }
++        }
+         return 0;
+     }
++    }
+ }
+ 
+ static int syscall_gdrom(SH4CPU *cpu) {
+@@ -339,19 +356,40 @@ static int syscall_gdrom(SH4CPU *cpu) {
+     }
+ }
+ 
++
++/* DCRECOMP_SYSCALL=1: name every BIOS syscall vector the game reaches, with the
++ * arguments in r4-r7, so a call the runtime does not implement - or answers
++ * with 0 - is visible instead of silently returning. */
++static int syscall_trace_on(void) {
++    static int on = -1;
++    if (on < 0) on = getenv("DCRECOMP_SYSCALL") ? 1 : 0;
++    return on;
++}
++
+ bool sh4_bios_syscall(SH4CPU *cpu) {
+     uint32_t pc = cpu->pc & 0x1FFFFFFF;
+     uint32_t vec = pc | 0x8C000000u;
++    /* Some titles call the GD-ROM service by its RAM entry point (0x8C0010F0)
++     * instead of through the vector table; same r4-r7 convention. */
++    if (vec == 0x8C0010F0u)
++        vec = BIOS_VEC_GDROM;
+     if (vec < BIOS_VEC_FIRST || vec > BIOS_VEC_LAST)
+         return false;
+ 
++    if (syscall_trace_on())
++        printf("[SYSCALL] vec=0x%08X pr=0x%08X r4=0x%08X r5=0x%08X r6=0x%08X r7=0x%08X\n",
++               vec, cpu->pr, cpu->r[4], cpu->r[5], cpu->r[6], cpu->r[7]);
++
+     int result;
+     switch (vec) {
+     case BIOS_VEC_SYSINFO:  result = syscall_sysinfo(cpu);  break;
+     case BIOS_VEC_ROMFONT:  result = syscall_romfont(cpu);  break;
+     case BIOS_VEC_FLASHROM: result = syscall_flashrom(cpu); break;
+     case BIOS_VEC_GDROM:    result = syscall_gdrom(cpu);    break;
+-    default:                return false;
++    default:
++        if (syscall_trace_on())
++            printf("[SYSCALL] UNIMPLEMENTED vec=0x%08X pr=0x%08X\n", vec, cpu->pr);
++        return false;
+     }
+ 
+     cpu->r[0] = (uint32_t)result;

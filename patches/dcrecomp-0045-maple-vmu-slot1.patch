@@ -1,0 +1,117 @@
+--- a/src/hal/dc_hardware.c
++++ b/src/hal/dc_hardware.c
+@@ -1685,6 +1685,29 @@
+     (void)hw;
+ }
+ 
++/* VMU flash image for the emulated Visual Memory (slot 1 of each port).
++ * 128 KB, loaded once from DCRECOMP_VMU (default disc/vmu.bin). A formatted
++ * Flycast default VMU works; missing file leaves a blank (unformatted) unit. */
++static uint8_t g_vmu_flash[131072];
++static int g_vmu_loaded;
++static void vmu_ensure_loaded(void) {
++    if (g_vmu_loaded) return;
++    g_vmu_loaded = 1;
++    memset(g_vmu_flash, 0, sizeof g_vmu_flash);
++    {
++        const char *p = getenv("DCRECOMP_VMU");
++        if (!p || !*p) p = "disc/vmu.bin";
++        FILE *f = fopen(p, "rb");
++        if (f) {
++            size_t n = fread(g_vmu_flash, 1, sizeof g_vmu_flash, f);
++            fclose(f);
++            printf("[MAPLE] VMU image %s (%zu bytes)\n", p, n);
++        } else {
++            printf("[MAPLE] VMU image %s not found - blank VMU\n", p);
++        }
++    }
++}
++
+ /* Process Maple DMA command table */
+ void dc_maple_dma(DCHardware *hw, uint32_t mdstar) {
+     uint8_t *ram = sh4_get_ram_ptr();
+@@ -1738,8 +1761,82 @@
+             /* Check if port has a connected device */
+             bool has_device = (port < 4) && hw->controller_connected[port];
+ 
+-            /* Non-main-unit subdevices (reci & 0x1F != 0) or no device â†’ -1 */
+-            if (!has_device || (reci & 0x1F) != 0) {
++            /* VMU in expansion slot 1 (bus address 0x01): reply layout
++             * follows Flycast's maple_sega_vmu (DeviceStatus 0x05, 28 words).
++             * The SDK parser reads the function-types word big-endian, so the
++             * storage bit (2) sits in the last payload byte (LE word 0x0E000000
++             * = MFID_1_Storage | MFID_2_LCD | MFID_3_Clock). */
++            bool slot1_vmu = has_device && (reci & 0x1F) == 0x01;
++            if (!has_device) {
++                resp[0] = (uint32_t)-1;
++            } else if (slot1_vmu) {
++                switch (command) {
++                case 0x01: /* MDC_DeviceRequest */
++                case 0x02: /* MDC_AllStatusReq */ {
++                    resp[0] = 0x05 | (src_addr << 8) | (dst_addr << 16) | (0x1C << 24);
++                    memset(resp_bytes + 4, 0, 112);
++                    resp_bytes[7] = 0x0E;   /* storage | LCD | clock */
++                    resp_bytes[8] = 0x7e; resp_bytes[9] = 0x7e;
++                    resp_bytes[10] = 0x3f; resp_bytes[11] = 0x40; /* clock def */
++                    resp_bytes[12] = 0x00; resp_bytes[13] = 0x05;
++                    resp_bytes[14] = 0x10; resp_bytes[15] = 0x00; /* LCD def */
++                    resp_bytes[16] = 0x00; resp_bytes[17] = 0x0f;
++                    resp_bytes[18] = 0x41; resp_bytes[19] = 0x00; /* storage def */
++                    resp_bytes[20] = 0xFF;  /* area code */
++                    resp_bytes[21] = 0x00;  /* direction */
++                    memset(resp_bytes + 22, 0x20, 90);
++                    memcpy(resp_bytes + 22, "Visual Memory", 13);
++                    memcpy(resp_bytes + 52,
++                           "Produced By or Under License From SEGA ENTERPRISES,LTD.", 55);
++                    resp_bytes[112] = 0x7c; resp_bytes[113] = 0x00; /* 12.4 mA */
++                    resp_bytes[114] = 0x82; resp_bytes[115] = 0x00; /* 13 mA */
++                    break;
++                }
++                case 0x0A: { /* MDCF_GetMediaInfo (storage, unformatted VMU) */
++                    static const uint8_t mi[24] = {
++                        0xff, 0x00, 0x00, 0x00, 0xff, 0x00, 0xfe, 0x00,
++                        0x01, 0x00, 0xfd, 0x00, 0x0d, 0x00, 0x00, 0x00,
++                        0xc8, 0x00, 0x1f, 0x00, 0x00, 0x00, 0x00, 0x00
++                    };
++                    resp[0] = 0x08 | (src_addr << 8) | (dst_addr << 16) | (0x07 << 24);
++                    memset(resp_bytes + 4, 0, 28);
++                    resp_bytes[7] = 0x02;  /* ft: MFID_1_Storage */
++                    memcpy(resp_bytes + 8, mi, sizeof mi);
++                    break;
++                }
++                case 0x0B: { /* MDCF_BlockRead (storage): ft, phase/block, 512 B */
++                    uint32_t xo = p_data[2];
++                    uint32_t blk = (uint32_t)(__builtin_bswap32(xo) & 0xFFFFu) & 0xFFu;
++                    vmu_ensure_loaded();
++                    resp[0] = 0x08 | (src_addr << 8) | (dst_addr << 16) | (0x82 << 24);
++                    memset(resp_bytes + 4, 0, 8);
++                    resp_bytes[7] = 0x02;               /* ft: MFID_1_Storage */
++                    resp_bytes[8] = (uint8_t)(xo);      /* echo xo little-endian */
++                    resp_bytes[9] = (uint8_t)(xo >> 8);
++                    resp_bytes[10] = (uint8_t)(xo >> 16);
++                    resp_bytes[11] = (uint8_t)(xo >> 24);
++                    memcpy(resp_bytes + 12, g_vmu_flash + blk * 512, 512);
++                    break;
++                }
++                case 0x0C: { /* MDCF_BlockWrite (storage): ft, phase/block, 512 B */
++                    uint32_t xo = p_data[2];
++                    uint32_t blk = (uint32_t)(__builtin_bswap32(xo) & 0xFFFFu) & 0xFFu;
++                    vmu_ensure_loaded();
++                    memcpy(g_vmu_flash + blk * 512, in_bytes + 12, 512);
++                    resp[0] = 0x07 | (src_addr << 8) | (dst_addr << 16) | (0x00 << 24);
++                    break;
++                }
++                case 0x03: /* MDC_DeviceReset */
++                case 0x04: /* MDC_DeviceKill */
++                case 0x0D: /* get-last-error */
++                case 0x0E: /* set condition */
++                    resp[0] = 0x07 | (src_addr << 8) | (dst_addr << 16) | (0x00 << 24);
++                    break;
++                default:
++                    resp[0] = (uint32_t)-1;
++                    break;
++                }
++            } else if ((reci & 0x1F) != 0) {
+                 resp[0] = (uint32_t)-1;
+             } else {
+                 MapleController *ctrl = &hw->controllers[port];

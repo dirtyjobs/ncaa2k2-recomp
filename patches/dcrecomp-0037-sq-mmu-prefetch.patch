@@ -1,0 +1,57 @@
+--- a/src/recompiler/sh4_cpu.c
++++ b/src/recompiler/sh4_cpu.c
+@@ -1434,13 +1434,53 @@
+     uint32_t qacr = cpu->qacr[sq_idx];
+     uint32_t dest = (((qacr >> 2) & 7) << 26) | (addr & 0x03FFFFE0);
+ 
+-    if (dest >= 0x10000000 && dest < 0x10800000) {
++    /* With the MMU enabled the store-queue writeback address is translated
++     * through the UTLB, not derived from QACR (Flycast sqWrite<true> ->
++     * mmu_TranslateSQW -> mmu_full_SQ). Games alias their TA list buffers
++     * into the SQ area this way: NCAA 2K2 maps 0xE0400000-0xE07FFFFF in 1 MB
++     * pages to RAM 0x0C800000-0x0CAFFFFF and writes its translucent list at
++     * 0xE048E2C0 -> physical 0x0C88E2C0, which the CH2-DMA then submits
++     * under its 0x82000000 list header. Ignoring the TLB sends those writes
++     * to the TA FIFO as list-0 polygons instead: the list-2 buffer stays
++     * zero and the translucent geometry (jersey decals, ground mesh) ends
++     * up in the opaque list with the wrong depth semantics. */
++    if (cpu->mmucr & 1) {
++        for (int i = 0; i < 64; i++) {
++            uint32_t entry_addr = cpu->utlb_addr[i];
++            if (!(entry_addr & 0x100)) continue;
++            uint32_t entry_data = cpu->utlb_data1[i];
++            int sz = ((entry_data >> 6) & 2) | ((entry_data >> 4) & 1);
++            uint32_t page_mask;
++            switch (sz) {
++            case 0: page_mask = 0xFFFFFC00; break;
++            case 1: page_mask = 0xFFFFF000; break;
++            case 2: page_mask = 0xFFFF0000; break;
++            default: page_mask = 0xFFF00000; break;
++            }
++            if ((addr & page_mask) == (entry_addr & page_mask)) {
++                dest = ((entry_data & 0x1FFFFC00) | (addr & ~page_mask)) & ~0x1Fu;
++                break;
++            }
++        }
++    }
++
++    if (((dest >> 26) & 7) == 4 && (dest & 0x01FFFFE0) < 0x800000) {
+         pvr2_ta_write(cpu->sq[sq_idx]);
++    } else if (dest >= DC_RAM_BASE && dest < DC_RAM_BASE + cpu->ram_size) {
++        uint32_t offset = dest & cpu->ram_mask;
++        if (offset + 32 <= cpu->ram_size) {
++            memcpy(cpu->ram + offset, cpu->sq[sq_idx], 32);
++        }
+     } else if (dest >= DC_VRAM_BASE && dest < DC_VRAM_BASE + DC_VRAM_SIZE) {
+         uint32_t offset = dest - DC_VRAM_BASE;
+         if (offset + 32 <= DC_VRAM_SIZE) {
+             memcpy(cpu->vram + offset, cpu->sq[sq_idx], 32);
+         }
++    } else if (dest >= 0x05000000u && dest < 0x05800000u) {
++        uint32_t offset = dest - 0x05000000u;
++        if (offset + 32 <= DC_VRAM_SIZE) {
++            memcpy(cpu->vram + offset, cpu->sq[sq_idx], 32);
++        }
+     } else {
+         for (int i = 0; i < 8; i++) {
+             sh4_write32(cpu, dest + i * 4, cpu->sq[sq_idx][i]);

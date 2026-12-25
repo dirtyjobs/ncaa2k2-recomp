@@ -1,0 +1,56 @@
+--- a/tools/static_recompile.py
++++ b/tools/static_recompile.py
+@@ -179,8 +179,17 @@
+                 continue
+             op = self.read_u16(off)
+             code, is_branch, target, has_delay = self.recompile_instruction(op, end - 2)
+-            if not (has_delay and ("jsr" in code or "bsrf" in code or
+-                                   ("bsr" in code and isinstance(target, int)))):
++            _is_cond = has_delay and ("bt/s" in code or "bf/s" in code)
++            if _is_cond:
++                # 0060 boundary conditional branch (bt/s, bf/s): same shape as
++                # the call case - the slot is the next function's first word,
++                # so slot+2 needs its own entry for the not-taken path.
++                if not (isinstance(target, int) and target % 2 == 0 and
++                        (target in self.functions or
++                         target in getattr(self, 'mid_entry_addrs', ()))):
++                    continue
++            elif not (has_delay and ("jsr" in code or "bsrf" in code or
++                                     ("bsr" in code and isinstance(target, int)))):
+                 continue
+             if end not in self.functions:
+                 continue
+@@ -1454,9 +1463,31 @@
+             # function, so the fall-through runs it - but the call must
+             # still happen first or the branch disappears.
+             if has_delay and ("jsr" in code or "bsrf" in code or
+-                              ("bsr" in code and isinstance(target, int))):
++                              ("bsr" in code and isinstance(target, int)) or
++                              "bt/s" in code or "bf/s" in code):
+                 _bafter = getattr(self, 'boundary_slot_after', {}).get(pc)
+-                if _bafter:
++                if _bafter and ("bt/s" in code or "bf/s" in code):
++                    # 0060 boundary conditional branch: without this the branch
++                    # vanished and control fell through into the next function
++                    # unconditionally.
++                    _dpc = self.offset_to_addr(offset + 2)
++                    _dcode, _, _, _ = self.recompile_instruction(
++                        self.read_u16(offset + 2), _dpc)
++                    _cond = "cpu->sr & SR_T" if "bt" in code else "!(cpu->sr & SR_T)"
++                    lines.append("    int _bt = 0;")
++                    lines.append("    {")
++                    lines.append(f"        {code}")
++                    lines.append(f"        _bt = ({_cond}) ? 1 : 0;")
++                    lines.append(f"        cpu->pc = 0x{_dpc:08X}u;")
++                    lines.append(f"        {_dcode} /* delay slot (boundary, before the branch) */")
++                    lines.append("    }")
++                    if is_local:
++                        lines.append(f"    if (_bt) goto L_{target:08X}; /* bt/bf (boundary) */")
++                    else:
++                        lines.append(f"    if (_bt) {{ func_{target:08X}(cpu); return; }} /* bt/bf tail (boundary) */")
++                    lines.append(f"    func_{_bafter:08X}(cpu); /* resume after the boundary delay slot */")
++                    lines.append("    return;")
++                elif _bafter:
+                     _dpc = self.offset_to_addr(offset + 2)
+                     _dcode, _, _, _ = self.recompile_instruction(
+                         self.read_u16(offset + 2), _dpc)

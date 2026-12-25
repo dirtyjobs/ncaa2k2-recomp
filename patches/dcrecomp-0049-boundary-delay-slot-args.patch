@@ -1,0 +1,71 @@
+--- a/tools/static_recompile.py
++++ b/tools/static_recompile.py
+@@ -161,6 +161,41 @@
+                             | self._jump_table_targets())
+ 
+         self._resolve_mid_entries()
++        self._collect_boundary_slot_mids()
++
++    def _collect_boundary_slot_mids(self):
++        """jsr/bsrf whose delay slot is the first instruction of the next
++        function. The emitter runs that slot inline before the call and then
++        continues at slot+2, so slot+2 has to be an entry of the next
++        function (mid entry: switch label + wrapper)."""
++        self.boundary_slot_after = {}
++        for addr in sorted(self.functions):
++            info = self.functions[addr]
++            end = info['end']
++            if end - addr < 2:
++                continue
++            off = self.addr_to_offset(end - 2)
++            if off < 0 or off + 2 > self.size:
++                continue
++            op = self.read_u16(off)
++            code, is_branch, target, has_delay = self.recompile_instruction(op, end - 2)
++            if not (has_delay and ("jsr" in code or "bsrf" in code)):
++                continue
++            if end not in self.functions:
++                continue
++            after = end + 2
++            nxt = self.functions[end]
++            if after not in self._emittable_addrs(end, nxt['end']):
++                continue
++            self.boundary_slot_after[end - 2] = after
++            cur = list(self.mid_entries.get(end, ()))
++            if after not in cur:
++                cur.append(after)
++            self.mid_entries[end] = sorted(set(cur))
++            self.mid_entry_addrs.add(after)
++        if self.boundary_slot_after:
++            print(f"  Boundary delay-slot calls: {len(self.boundary_slot_after)} "
++                  f"(slot+2 entries added)")
+ 
+     def _resolve_mid_entries(self):
+         """Find entry points that land inside an existing function.
+@@ -1388,8 +1423,24 @@
+             # function, so the fall-through runs it - but the call must
+             # still happen first or the branch disappears.
+             if has_delay and ("jsr" in code or "bsrf" in code):
+-                lines.append(f"    {code}")
+-                lines.append("    sh4_call_indirect(cpu);")
++                _bafter = getattr(self, 'boundary_slot_after', {}).get(pc)
++                if _bafter:
++                    _dpc = self.offset_to_addr(offset + 2)
++                    _dcode, _, _, _ = self.recompile_instruction(
++                        self.read_u16(offset + 2), _dpc)
++                    lines.append("    {")
++                    lines.append(f"        {code}")
++                    lines.append("        uint32_t _ds_tgt = cpu->pc;")
++                    lines.append(f"        cpu->pc = 0x{_dpc:08X}u;")
++                    lines.append(f"        {_dcode} /* delay slot (boundary, before the call) */")
++                    lines.append("        cpu->pc = _ds_tgt;")
++                    lines.append("    }")
++                    lines.append("    sh4_call_indirect(cpu);")
++                    lines.append(f"    func_{_bafter:08X}(cpu); /* resume after the boundary delay slot */")
++                    lines.append("    return;")
++                else:
++                    lines.append(f"    {code}")
++                    lines.append("    sh4_call_indirect(cpu);")
+             elif (has_delay and is_branch and isinstance(target, int)
+                   and "bra" in code and "bsr" not in code):
+                 # 0029 boundary bra: the delay slot lives in the next chunk,

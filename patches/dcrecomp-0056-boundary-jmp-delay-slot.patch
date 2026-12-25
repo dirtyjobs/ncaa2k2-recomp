@@ -1,0 +1,30 @@
+--- a/tools/static_recompile.py
++++ b/tools/static_recompile.py
+@@ -1273,6 +1273,27 @@
+                 offset += 4
+                 continue
+ 
++            # jmp/braf whose delay slot is the first instruction of the next
++            # function (the slot is a known entry, so it is not part of this
++            # function). The branch target is already in cpu->pc; run the slot
++            # before dispatching. Falling through into the next function instead
++            # silently retargets the jump (e.g. thunk 0x8C01D950 -> 0x8C013C56
++            # became a fall-through to the 0x8C01D956 thunk -> 0x8C013D2A).
++            if (has_delay and target == "indirect"
++                    and ("jmp" in code or "braf" in code)
++                    and offset + 2 >= func_end and offset + 2 < self.size):
++                delay_pc = self.offset_to_addr(offset + 2)
++                delay_code, _, _, _ = self.recompile_instruction(
++                    self.read_u16(offset + 2), delay_pc)
++                lines.append(f"    {code}")
++                lines.append("    { uint32_t _jmp_tgt = cpu->pc;")
++                lines.append(f"    {delay_code} /* delay slot, across boundary (jmp) */")
++                lines.append("    cpu->pc = _jmp_tgt; }")
++                lines.append("    sh4_jump_indirect(cpu);")
++                lines.append("    return;")
++                offset += 4
++                continue
++
+             # Handle delay slots for branch instructions
+             if has_delay and offset + 2 < func_end:
+                 delay_opcode = self.read_u16(offset + 2)

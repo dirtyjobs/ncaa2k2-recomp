@@ -1,0 +1,53 @@
+--- a/src/hal/dc_hardware.c
++++ b/src/hal/dc_hardware.c
+@@ -1095,8 +1095,15 @@
+ static void aica_set_aeg_state(int ch, int state) {
+     AicaChan *c = &g_aica_ch[ch];
+     c->aeg_state = state;
+-    if (state == AICA_EG_RELEASE)
+-        g_aica_regs[ch * AICA_CH_STRIDE] &= ~0x4000u;   /* KYONB off */
++    /* P453: do not touch the KYONB register bit (word0 bit14) here. Hardware
++     * leaves the register bit as written; software clears it when it writes
++     * key-off. Clearing it on release/natural end lost the ARM7 driver's
++     * completion post: the driver's timer poll reads 0x2814 (current
++     * address), and when LEA-ca <= 2 reads channel word0 bit14 at 0x2250.
++     * If the ARM7 burst split between the two reads and the channel had been
++     * disabled in between, the driver saw KYONB=0 and retired the voice
++     * silently without posting the 0x18 reply. The game's AFS/VCCD stream
++     * flag then stayed latched and the SH-4 spun forever (Family 2 freeze). */
+ }
+ 
+ static void aica_disable(int ch) {
+@@ -1733,7 +1740,6 @@
+             g_arm7_wired = true;
+         }
+         arm7_set_reset(&g_arm7, false);
+-        printf("[A7REL] released, instrs now=%llu\n", (unsigned long long)g_arm7.instructions);
+         /* Let the driver boot while it would on hardware. The SH-4's own code
+          * spends ~2M loop iterations (~20 ms) here before it touches sound RAM
+          * again, and real hardware runs the ARM7 through those milliseconds.
+@@ -1759,7 +1765,6 @@
+         sh4_aica_arm_released();
+     } else if (off == AICA_ARM_RESET_OFF && (val & 1)) {
+         arm7_set_reset(&g_arm7, true);
+-        printf("[A7RST] held in reset, instrs=%llu\n", (unsigned long long)g_arm7.instructions);
+     } else if (off == AICA_SCIRE) {
+         static int acks;
+         if (getenv("DCRECOMP_ARM7") && acks < 8) {
+@@ -2405,16 +2410,6 @@
+         if (arm_debt > maxdebt) arm_debt = maxdebt;
+         if (arm_debt < 0) arm_debt = 0;
+         int burst = arm_debt > maxburst ? maxburst : (int)arm_debt;
+-        if (burst <= 0 && g_arm7.running) {
+-            static uint64_t warn_ms;
+-            if (now >= warn_ms) {
+-                warn_ms = now + 1000;
+-                printf("[A7STALL] debt=%lld now_us=%llu last_us=%llu burst=%d running=%d hz=%d\n",
+-                       (long long)arm_debt, (unsigned long long)now_us,
+-                       (unsigned long long)arm_last_us, burst, (int)g_arm7.running, hz);
+-                fflush(stdout);
+-            }
+-        }
+         if (burst > 0) {
+             g_in_arm7 = 1;
+             arm7_run(&g_arm7, burst);

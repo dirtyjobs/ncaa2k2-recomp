@@ -1,0 +1,39 @@
+--- a/src/recompiler/sh4_cpu.c
++++ b/src/recompiler/sh4_cpu.c
+@@ -256,6 +256,13 @@
+ static unsigned g_irq_repeats = 0;     /* deliveries since the pending set last emptied */
+ 
+ 
++/* The guest's own exception return restores the interrupted register file
++ * from its frame and ends in rte. When that happens, putting our saved frame
++ * back on top would undo it. The guest rte path sets this and the delivery
++ * below leaves the registers alone. */
++static int g_irq_keep_regs = 0;
++void sh4_irq_keep_registers(void) { g_irq_keep_regs = 1; }
++
+ void sh4_set_irq_handler(void (*handler)(SH4CPU *cpu)) {
+     g_irq_handler = handler;
+     printf("[IRQ] handler %s\n", handler ? "registered" : "cleared");
+@@ -475,12 +482,16 @@
+     g_irq_handler(cpu);
+     g_in_irq = false;
+ 
+-    memcpy(cpu->r, f.r, sizeof f.r);
+-    cpu->pr = f.pr; cpu->sr = f.sr; cpu->gbr = f.gbr;
+-    cpu->mach = f.mach; cpu->macl = f.macl;
+-    cpu->fpul = f.fpul; cpu->fpscr = f.fpscr;
+-    memcpy(cpu->fr, f.fr, sizeof f.fr);
+-    memcpy(cpu->xf, f.xf, sizeof f.xf);
++    if (g_irq_keep_regs) {
++        g_irq_keep_regs = 0;   /* the guest restored the frame itself */
++    } else {
++        memcpy(cpu->r, f.r, sizeof f.r);
++        cpu->pr = f.pr; cpu->sr = f.sr; cpu->gbr = f.gbr;
++        cpu->mach = f.mach; cpu->macl = f.macl;
++        cpu->fpul = f.fpul; cpu->fpscr = f.fpscr;
++        memcpy(cpu->fr, f.fr, sizeof f.fr);
++        memcpy(cpu->xf, f.xf, sizeof f.xf);
++    }
+ }
+ 
+ DCHardware *sh4_get_hardware(void) {

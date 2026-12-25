@@ -1,0 +1,14 @@
+diff --git a/tools/static_recompile.py b/tools/static_recompile.py
+index e29958c..c8bef55 100644
+--- a/tools/static_recompile.py
++++ b/tools/static_recompile.py
+@@ -1373,6 +1373,9 @@ class SH4Recompiler:
+             f.write("      } }\n")
+             f.write("    uint32_t lookup = phys | 0x80000000;\n")
+             f.write("    void (*fn)(SH4CPU *cpu) = find_function(lookup);\n")
++            f.write("    /* fallback: P0/P2 alias (image linked at 0x0Cxxxxxx) */\n")
++            f.write("    if (!fn) fn = find_function(cpu->pc);\n")
++            f.write("    if (!fn) fn = find_function(phys);\n")
+             f.write("    if (!fn) {\n")
+             f.write("        /* Handle relocated bootstrap: 0x0C004000-0x0C008000 -> +0xC100 */\n")
+             f.write("        if (phys >= 0x0C004000 && phys < 0x0C008000) {\n")

@@ -1,0 +1,37 @@
+--- a/src/hal/dc_hardware.c
++++ b/src/hal/dc_hardware.c
+@@ -1236,11 +1236,15 @@
+     c->enabled = 1;
+     aica_set_aeg_state(ch, AICA_EG_ATTACK);
+     c->aeg_val = 0x280 << 16;
+-    if (c->feg_active) {
+-        c->feg_state = AICA_EG_ATTACK;
+-        c->feg_val = (aica_ch16(ch, 11) & 0x1FFF) << 16;
+-        c->feg_prev1 = c->feg_prev2 = 0;
+-    }
++    /* 0073: the filter envelope starts from FLV0 whether or not the filter is
++     * active yet. Flycast's KEY_ON calls SetFegState(EG_Attack), which always
++     * loads FEG.value from FLV0 and clears the filter history; some drivers
++     * (NCAA 2K2's streamed booth voice) key the channel on first and write
++     * Q/FLV0 afterwards, so an "active" test here left feg_val at 0 and the
++     * low-pass output was digital silence for the whole line. */
++    c->feg_state = AICA_EG_ATTACK;
++    c->feg_val = (aica_ch16(ch, 11) & 0x1FFF) << 16;
++    c->feg_prev1 = c->feg_prev2 = 0;
+     c->ca = 0;
+     c->step = 0;
+     c->looped = 0;
+@@ -1495,6 +1499,13 @@
+     case 8: aica_update_atts(ch); break;
+     case 9: aica_update_atts(ch); break;
+     case 10: aica_update_feg(ch); aica_update_atts(ch); break;
++    case 11: aica_update_feg(ch);
++             /* 0073: FLV0 is the level the filter envelope starts from, and
++              * streaming drivers rewrite it every frame while the voice plays;
++              * while the FEG has not left its attack phase it sits at FLV0. */
++             if (g_aica_ch[ch].feg_state == AICA_EG_ATTACK)
++                 g_aica_ch[ch].feg_val = (aica_ch16(ch, 11) & 0x1FFF) << 16;
++             break;
+     default: aica_update_feg(ch); break;
+     }
+ }

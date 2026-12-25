@@ -1,0 +1,14 @@
+--- a/tools/static_recompile.py
++++ b/tools/static_recompile.py
+@@ -472,7 +472,10 @@
+             off = self.addr_to_offset(addr)
+             if 0 <= off < self.size - 3:
+                 val = self.read_u32(off)
+-                return f"cpu->r[{n}] = 0x{val:08X}u; /* @0x{addr:08X} */", False, None, False
++                # pc= in the comment: the tree generator turns this folded load back
++                # into a guest-memory read, and an interrupt taken inside that
++                # read must record the instruction's own address, not a stale one.
++                return f"cpu->r[{n}] = 0x{val:08X}u; /* @0x{addr:08X} pc=0x{pc:08X} */", False, None, False
+             return f"cpu->r[{n}] = sh4_read32(cpu, 0x{addr:08X}u); /* PC-rel */", False, None, False
+ 
+         # ---- MOV.W @(disp,PC), Rn ----

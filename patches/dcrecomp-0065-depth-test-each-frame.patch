@@ -1,0 +1,17 @@
+diff --git a/src/hal/pvr2_render.c b/src/hal/pvr2_render.c
+--- a/src/hal/pvr2_render.c
++++ b/src/hal/pvr2_render.c
+@@ -1366,6 +1366,13 @@
+     }
+     glStencilMask(0xFF);
+     glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
++    /* 0065: the framebuffer presenter disables GL_DEPTH_TEST and never restores
++     * it, so every frame must re-enable depth testing itself. Without this a
++     * late opaque polygon that relies on the depth test - the pre-game
++     * transition submits its SEGA background quad last with DepthMode GREATER
++     * and a far z - paints over the 3D football and logo. */
++    glEnable(GL_DEPTH_TEST);
++    glDepthMask(GL_TRUE);
+ 
+     glUseProgram(g_shader);
+     glUniform2f(g_uniform_screen_size, (float)g_width, (float)g_height);

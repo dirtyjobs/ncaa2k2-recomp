@@ -1,0 +1,31 @@
+--- a/src/hal/pvr2_render.c
++++ b/src/hal/pvr2_render.c
+@@ -298,14 +298,21 @@
+     sig = hash_bytes(sig, &t->tcw, 4);
+     sig = hash_bytes(sig, &t->pal_ctrl, 4);
+     uint32_t len;
+-    if (t->mip) {
+-        uint32_t off = t->vq ? k_vq_mip[t->texU + 3]
+-                             : (k_other_mip[t->texU + 3] * (uint32_t)t->bpp) / 8;
+-        len = off + (uint32_t)t->w * (uint32_t)t->h * (uint32_t)t->bpp / 8;
+-    } else {
+-        len = (uint32_t)t->w * (uint32_t)t->h * (uint32_t)t->bpp / 8;
++    {   /* 0067: hash exactly the bytes the texture occupies, like Flycast
++         * ComputeHash. VQ data is one byte per 2x2 block (w*h/4), not
++         * w*h*bpp/8; the old length ran past the end of a VQ texture into the
++         * neighbouring VRAM, so a change next door invalidated and re-uploaded
++         * this texture every time. k_vq_mip already includes the 0x800 codebook. */
++        uint32_t data = t->vq ? ((uint32_t)t->w * (uint32_t)t->h / 4)
++                              : ((uint32_t)t->w * (uint32_t)t->h * (uint32_t)t->bpp / 8);
++        if (t->mip) {
++            uint32_t off = t->vq ? k_vq_mip[t->texU + 3]
++                                 : (k_other_mip[t->texU + 3] * (uint32_t)t->bpp) / 8;
++            len = off + data;
++        } else {
++            len = data + (t->vq ? 0x800u : 0u);
++        }
+     }
+-    if (t->vq) len += 0x800;
+     if (t->scan) {
+         /* planar: 4x1 blocks of 16bpp pixels (8 bytes) or 1 byte per block for VQ */
+         len = t->vq ? (t->stride_pixels * (uint32_t)t->h) / 4

@@ -1,0 +1,831 @@
+--- a/include/hal/dc_bios.h
++++ b/include/hal/dc_bios.h
+@@ -29,6 +29,12 @@
+ #define BIOS_VEC_ROMFONT   0x8C0000B4u
+ #define BIOS_VEC_FLASHROM  0x8C0000B8u
+ #define BIOS_VEC_GDROM     0x8C0000BCu
++/* Undocumented BIOS vector the NFL 2K2 era games call with r4=1/3 (a
++ * message/monitor hook; nothing writes it, the BIOS does). Stub: return 0. */
++#define BIOS_VEC_EXTRA     0x8C0000E0u
++/* BIOS trampoline the game jumps to after restoring a thread context
++ * (SPC/SSR loaded): behaves as the exception return itself. */
++#define BIOS_VEC_RTE       0x8C000010u
+ 
+ #define BIOS_VEC_FIRST     BIOS_VEC_SYSINFO
+ #define BIOS_VEC_LAST      BIOS_VEC_GDROM
+@@ -50,5 +56,6 @@
+  * LBA the track begins at, which for a Dreamcast GD-ROM is not 0 - the
+  * high-density area starts at 45000 and later tracks start higher still. */
+ void sh4_bios_set_gdrom_track(const char *path, uint32_t start_lba);
++void sh4_bios_set_gdrom_track_ctrl(const char *path, uint32_t start_lba, uint32_t ctrl);
+ 
+ #endif /* DC_BIOS_H */
+--- a/src/hal/dc_bios.c
++++ b/src/hal/dc_bios.c
+@@ -13,6 +13,7 @@
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
++#include <execinfo.h>
+ 
+ /* 128KB, the size of a Dreamcast's flash. Erased flash reads as 0xFF; starting
+  * from zeros makes a game think there is a corrupt block rather than a blank
+@@ -53,6 +54,7 @@
+      * somewhere sh4_bios_syscall() can identify. */
+     for (uint32_t v = BIOS_VEC_FIRST; v <= BIOS_VEC_LAST; v += 4)
+         sh4_write32(cpu, v, v);
++    sh4_write32(cpu, BIOS_VEC_EXTRA, BIOS_VEC_EXTRA);
+     printf("[BIOS] syscall vectors installed (0x%08X-0x%08X)\n",
+            BIOS_VEC_FIRST, BIOS_VEC_LAST);
+ }
+@@ -134,26 +136,41 @@
+ 
+ /* ---- GD-ROM (GDC) ------------------------------------------------------
+  *
+- * Games reach the drive through vector 0x8C0000BC, with r7 selecting a call:
++ * Games reach the drive through vector 0x8C0000BC (or its RAM entry point
++ * 0x8C0010F0), with r7 selecting the call:
+  *
+- *   0 ReqCmd(cmd, param)     queue a command, returns a request id
+- *   1 GetCmdStat(id, stat)   0 = done, 1 = still processing
+- *   2 ExecServer()           let the drive make progress
+- *   3 InitSystem()           reset the driver
+- *   4 GetDrvStat(stat)       stat[0] = drive state, stat[1] = disc type
++ *   0 ReqCmd(cmd, param)     queue a command, returns its request id (0 if busy)
++ *   1 GetCmdStat(id, stat)   0 OK, 1 BUSY, 2 COMPLETE, 3 CONTINUE, -1 ERR
++ *   2 ExecServer()           let the queued command run
++ *   3 InitSystem()
++ *   4 GetDrvStat(stat[2])
++ *   5 G1_DMA_END(callback, arg)
++ *   6 gdc_dma_transfer(handle, {buffer, size})   pull the next DMA chunk
++ *   7 check DMA transfer (write remaining bytes, OK while CONTINUE)
++ *   8 read abort
+  *
+- * We complete commands synchronously inside ReqCmd - there is no drive to wait
+- * for - and report "done" from the first GetCmdStat. Sector reads are served
+- * from the disc's data track, which is what the game actually wants: its files
+- * live at absolute LBAs on the disc, not in the extracted directory.
++ * This follows the Sega BIOS behaviour the HLE in Flycast reproduces:
++ * command 28 (GDCC_DMA_READ_REQ) starts a multi-sector read that stays in
++ * CONTINUE state while data remains; the game's driver pulls chunks with
++ * syscall 6; every chunk raises the GDROM DMA interrupt (ISTNRM bit 14) and
++ * that ISR re-registers its completion callback with syscall 5, which the BIOS
++ * calls back immediately (the "2K sports" G1 DMA end behaviour). All sector
++ * numbers in this API are FADs (LBA + 150); the .gdi track table holds image
++ * LBAs, so the 150 is stripped when a sector is looked up.
+  */
+ 
+-#define GDC_CMD_PIOREAD   16
+-#define GDC_CMD_DMAREAD   17
+-#define GDC_CMD_GETTOC    18
+-#define GDC_CMD_GETTOC2   19
+-#define GDC_CMD_INIT      24
+-#define GDC_CMD_GETSES    35
++#define GDC_CMD_PIOREAD       16
++#define GDC_CMD_DMAREAD       17
++#define GDC_CMD_GETTOC        18
++#define GDC_CMD_GETTOC2       19
++#define GDC_CMD_INIT          24
++#define GDC_CMD_DMA_READ_REQ  28
++
++#define GD_OK       0
++#define GD_BUSY     1
++#define GD_COMPLETE 2
++#define GD_CONTINUE 3
++#define GD_ERR     (-1)
+ 
+ #define GDC_SECTOR_SIZE   2048
+ #define GDC_RAW_SECTOR    2352
+@@ -170,25 +187,40 @@
+     FILE *f;
+     uint32_t start_lba;
+     uint32_t sectors;
++    uint32_t ctrl;      /* 4 = data, 0 = audio (TOC control nibble) */
+ } g_tracks[GDC_MAX_TRACKS];
+ static int g_track_count = 0;
+-static uint32_t g_disc_start_lba = 0;   /* first data track, for the TOC */
+-static uint32_t g_gdc_next_id = 1;
+-static uint32_t g_gdc_last_id = 0;
+-static uint32_t g_gdc_reported_id = 0xFFFFFFFFu;
+-
+-/* Command code behind each id, so the GetCmdStat answer stays correct after
+- * the driver has queued newer commands. */
+-#define GDC_ID_SLOTS 64
+-static uint32_t g_gdc_cmd_of_id[GDC_ID_SLOTS];
+-static uint32_t g_gdc_last_cmd = 0;   /* command code behind g_gdc_last_id */
+-/* Open streaming read (CD_CMD_DMAREAD_STREAM): position and extent. */
+-static int      g_stream_open    = 0;
+-static uint32_t g_stream_lba     = 0;
+-static uint32_t g_stream_end     = 0;
+-static uint32_t g_stream_bytes   = 0;
+ 
+-void sh4_bios_set_gdrom_track(const char *path, uint32_t start_lba) {
++static struct {
++    int      status;
++    uint32_t last_id;
++    uint32_t next_id;
++    uint32_t command;
++    uint32_t params[4];
++    uint32_t result[4];
++    uint32_t cur_sector;        /* FAD */
++    uint32_t multi_sector;      /* FAD of the sector being served */
++    uint32_t multi_offset;      /* byte offset inside that sector */
++    uint32_t multi_count;       /* bytes remaining in the multi read */
++    uint32_t multi_total;
++    uint32_t multi_callback;
++    uint32_t multi_callback_arg;
++    int      dma_trans_ended;
++} g_gd = { GD_OK, 0xFFFFFFFFu, 2, 0, {0}, {0}, 0, 0, 0, 0, 0, 0, 0, 0 };
++
++/* Harness hooks (main.c). */
++extern void sh4_call_indirect(SH4CPU *cpu);
++extern int  ncaa_in_irq_call(void);
++
++static void gd_reset_state(void) {
++    memset(&g_gd, 0, sizeof g_gd);
++    g_gd.status = GD_OK;
++    g_gd.last_id = 0xFFFFFFFFu;
++    g_gd.next_id = 2;
++}
++
++void sh4_bios_set_gdrom_track_ctrl(const char *path, uint32_t start_lba,
++                                   uint32_t ctrl) {
+     if (g_track_count >= GDC_MAX_TRACKS) {
+         printf("[BIOS] gdrom: too many tracks, ignoring %s\n", path);
+         return;
+@@ -205,304 +237,428 @@
+     g_tracks[g_track_count].f = f;
+     g_tracks[g_track_count].start_lba = start_lba;
+     g_tracks[g_track_count].sectors = (uint32_t)(size / GDC_RAW_SECTOR);
+-    if (g_track_count == 0)
+-        g_disc_start_lba = start_lba;
+-    printf("[BIOS] gdrom: track %d = %s, LBA %u..%u\n",
++    g_tracks[g_track_count].ctrl = ctrl;
++    printf("[BIOS] gdrom: track %d = %s, LBA %u..%u%s\n",
+            g_track_count, path, start_lba,
+-           start_lba + g_tracks[g_track_count].sectors - 1);
++           start_lba + g_tracks[g_track_count].sectors - 1,
++           ctrl == 4 ? "" : " (audio)");
+     g_track_count++;
+ }
+ 
+-/* Copy `count` 2048-byte sectors starting at absolute `lba` into guest memory. */
+-static int gdc_read_sectors(SH4CPU *cpu, uint32_t lba, uint32_t count, uint32_t dest) {
++void sh4_bios_set_gdrom_track(const char *path, uint32_t start_lba) {
++    sh4_bios_set_gdrom_track_ctrl(path, start_lba, 4);
++}
++
++/* FAD -> image LBA offset: 150 frames unless overridden for A/B runs. */
++static uint32_t gd_fad_sub(void) {
++    const char *e = getenv("DCRECOMP_FAD_SUB");
++    return e ? (uint32_t)strtoul(e, NULL, 0) : 150u;
++}
++
++/* Read the 2048 user bytes of the sector at FAD `fad` into out. */
++static int gd_read_sector_fad(uint32_t fad, uint8_t *out) {
+     static uint8_t sector[GDC_RAW_SECTOR];
+-    for (uint32_t i = 0; i < count; i++) {
+-        memset(sector, 0, sizeof sector);
+-        gdc_sectors_read++;
+-        uint32_t want = lba + i;
+-        for (int t = 0; t < g_track_count; t++) {
+-            if (want < g_tracks[t].start_lba ||
+-                want >= g_tracks[t].start_lba + g_tracks[t].sectors)
+-                continue;
+-            long off = (long)(want - g_tracks[t].start_lba) * GDC_RAW_SECTOR;
+-            if (fseek(g_tracks[t].f, off, SEEK_SET) == 0)
+-                fread(sector, 1, GDC_RAW_SECTOR, g_tracks[t].f);
+-            break;
+-        }
+-        const uint8_t *user = sector + GDC_DATA_OFFSET;
+-        uint32_t at = dest + i * GDC_SECTOR_SIZE;
+-
+-        /* Straight into RAM when the destination is RAM, which it always is for
+-         * a disc transfer. Going through sh4_write8 a byte at a time made a
+-         * game that streams assets - this one issues 20k reads a minute -
+-         * spend all its time in the copy. */
+-        uint8_t *ram = sh4_get_ram_ptr();
+-        uint32_t phys = at & 0x1FFFFFFF;
++    memset(sector, 0, sizeof sector);
++    gdc_sectors_read++;
++    uint32_t want = fad - gd_fad_sub();
++    for (int t = 0; t < g_track_count; t++) {
++        if (want < g_tracks[t].start_lba ||
++            want >= g_tracks[t].start_lba + g_tracks[t].sectors)
++            continue;
++        long off = (long)(want - g_tracks[t].start_lba) * GDC_RAW_SECTOR;
++        if (fseek(g_tracks[t].f, off, SEEK_SET) == 0)
++            fread(sector, 1, GDC_RAW_SECTOR, g_tracks[t].f);
++        break;
++    }
++    memcpy(out, sector + GDC_DATA_OFFSET, GDC_SECTOR_SIZE);
++    return 0;
++}
++
++/* Copy bytes into guest RAM, using the RAM pointer when the destination is
++ * RAM (the normal case for disc transfers). */
++static void gd_guest_write(SH4CPU *cpu, uint32_t addr, const uint8_t *src,
++                           uint32_t len) {
++    uint8_t *ram = sh4_get_ram_ptr();
++    uint32_t i = 0;
++    while (i < len) {
++        uint32_t at = addr + i;
++        uint32_t phys = at & 0x1FFFFFFFu;
+         if (ram && phys >= DC_RAM_BASE &&
+-            phys + GDC_SECTOR_SIZE <= DC_RAM_BASE + sh4_get_ram_size()) {
+-            memcpy(ram + (phys & sh4_get_ram_mask()), user, GDC_SECTOR_SIZE);
++            phys < DC_RAM_BASE + sh4_get_ram_size()) {
++            uint32_t room = DC_RAM_BASE + sh4_get_ram_size() - phys;
++            uint32_t n = len - i;
++            if (n > room) n = room;
++            memcpy(ram + (phys & sh4_get_ram_mask()), src + i, n);
++            i += n;
+         } else {
+-            for (uint32_t b = 0; b < GDC_SECTOR_SIZE; b++)
+-                sh4_write8(cpu, at + b, user[b]);
++            sh4_write8(cpu, at, src[i]);
++            i++;
+         }
+     }
++}
++
++/* Copy `count` 2048-byte sectors starting at FAD `fad` into guest memory. */
++static int gdc_read_sectors(SH4CPU *cpu, uint32_t fad, uint32_t count,
++                            uint32_t dest) {
++    static uint8_t buf[GDC_SECTOR_SIZE];
++    for (uint32_t i = 0; i < count; i++) {
++        gd_read_sector_fad(fad + i, buf);
++        gd_guest_write(cpu, dest + i * GDC_SECTOR_SIZE, buf, GDC_SECTOR_SIZE);
++    }
++    if (gdc_sectors_read) {
++        sh4_credit_elapsed_ms(gdc_sectors_read * 1000u / GDC_SECTORS_PER_SECOND);
++        gdc_sectors_read = 0;
++    }
+     return 0;
+ }
+ 
+-static int gdc_exec(SH4CPU *cpu, uint32_t cmd, uint32_t param) {
++/* Multi-sector DMA transfer: copy `size` bytes from the current read position
++ * into guest memory, then raise the GDROM DMA completion interrupt. */
++static void gd_multi_xfer(SH4CPU *cpu, uint32_t dest, uint32_t size) {
++    static uint8_t buf[GDC_SECTOR_SIZE];
++    if (size > g_gd.multi_count) size = g_gd.multi_count;
++    while (size > 0) {
++        gd_read_sector_fad(g_gd.multi_sector, buf);
++        uint32_t remaining = GDC_SECTOR_SIZE - g_gd.multi_offset;
++        uint32_t n = size < remaining ? size : remaining;
++        gd_guest_write(cpu, dest, buf + g_gd.multi_offset, n);
++        dest += n;
++        g_gd.multi_offset += n;
++        g_gd.multi_count -= n;
++        size -= n;
++        if (g_gd.multi_offset >= GDC_SECTOR_SIZE) {
++            g_gd.multi_sector++;
++            g_gd.multi_offset = 0;
++        }
++    }
++    g_gd.cur_sector = g_gd.multi_sector;
++    g_gd.result[2] = GDC_SECTOR_SIZE;
++    g_gd.result[3] = g_gd.multi_count > 0 ? 1 : 0;  /* WAIT_IRQ / WAIT_INTERNAL */
++    g_gd.dma_trans_ended = 1;
++    if (g_gd.multi_count == 0)
++        g_gd.status = GD_COMPLETE;
++    dc_gdrom_signal_complete(sh4_get_hardware());
++}
++
++static uint32_t gd_toc_word(uint32_t ctrl, uint32_t fad) {
++    return ((ctrl & 0xFu) << 28) | (1u << 24) | (fad & 0xFFFFFFu);
++}
++
++static void gd_write_toc(SH4CPU *cpu, uint32_t area, uint32_t out) {
++    uint32_t op = out & 0x1FFFFFFFu;
++    if (op < 0x0C000000u || op >= 0x0C100000u || g_track_count <= 0)
++        return;
++    uint32_t toc[102];
++    for (int i = 0; i < 102; i++) toc[i] = 0xFFFFFFFFu;
++    int first, last;
++    if (area == 0) {
++        first = 0;
++        last = g_track_count > 1 ? 1 : 0;
++    } else {
++        first = g_track_count > 2 ? 2 : 0;
++        last = g_track_count - 1;
++    }
++    toc[99]  = gd_toc_word(g_tracks[first].ctrl, (uint32_t)(first + 1) << 16);
++    toc[100] = gd_toc_word(g_tracks[last].ctrl,  (uint32_t)(last + 1) << 16);
++    uint32_t lead;
++    if (area == 0 && g_track_count > 1)
++        lead = g_tracks[1].start_lba + g_tracks[1].sectors + 150u;
++    else
++        lead = g_tracks[last].start_lba + g_tracks[last].sectors + 150u;
++    toc[101] = gd_toc_word(g_tracks[last].ctrl, lead);
++    for (int i = first; i <= last; i++)
++        toc[i] = gd_toc_word(g_tracks[i].ctrl, g_tracks[i].start_lba + 150u);
++    for (int i = 0; i < 102; i++)
++        sh4_write32(cpu, out + i * 4, toc[i]);
++    printf("[BIOS] gdrom: toc area %u -> %08X %08X %08X %08X ... last %08X\n",
++           area, toc[first], toc[99], toc[100], toc[101], toc[last]);
++}
++
++/* Run the queued command (called from ExecServer). */
++static void gdc_exec_command(SH4CPU *cpu) {
+     static int logged = 0;
++    uint32_t cmd = g_gd.command;
++    uint32_t *p = g_gd.params;
+     switch (cmd) {
+     case GDC_CMD_PIOREAD:
+     case GDC_CMD_DMAREAD: {
+-        /* param -> { lba, count, buffer, ... } */
+-        uint32_t lba   = sh4_read32(cpu, param);
+-        uint32_t count = sh4_read32(cpu, param + 4);
+-        uint32_t dest  = sh4_read32(cpu, param + 8);
+-        { static unsigned long n = 0, sectors = 0;
+-          n++; sectors += count;
+-          if ((n % 200) == 0)
+-              printf("[BIOS] gdrom: %lu reads, %lu sectors (%lu KB)\n", n, sectors, sectors * 2); }
+-        if (logged < 8) {
++        uint32_t fad   = p[0] & 0xFFFFFFu;
++        uint32_t count = p[1];
++        uint32_t dest  = p[2];
++        if (logged < 16) {
+             logged++;
+-            printf("[BIOS] gdrom read: lba %u x%u -> 0x%08X\n", lba, count, dest);
+-        }
+-        int r = gdc_read_sectors(cpu, lba, count, dest);
+-        if (gdc_sectors_read) {
+-            sh4_credit_elapsed_ms(gdc_sectors_read * 1000u / GDC_SECTORS_PER_SECOND);
+-            gdc_sectors_read = 0;
++            printf("[BIOS] gdrom read: fad %u x%u -> 0x%08X\n", fad, count, dest);
+         }
+-        return r;
++        gdc_read_sectors(cpu, fad, count, dest);
++        g_gd.result[2] = count * GDC_SECTOR_SIZE;
++        g_gd.result[3] = 0;
++        break;
+     }
+-    case GDC_CMD_INIT:
+-        return 0;
+     case GDC_CMD_GETTOC:
+     case GDC_CMD_GETTOC2:
+-        /* A TOC the game can parse: one data track starting where ours does. */
+-        if (param) {
+-            uint32_t out = sh4_read32(cpu, param + 4);
+-            if (getenv("DCRECOMP_GDROM")) {
+-                printf("[BIOS] gdrom: toc param %08X %08X %08X %08X -> out 0x%08X\n",
+-                       sh4_read32(cpu, param), sh4_read32(cpu, param + 4),
+-                       sh4_read32(cpu, param + 8), sh4_read32(cpu, param + 12),
+-                       out);
+-            }
+-            /* Only write when the destination is really RAM: the block layout
+-             * is a guess, and 396 bytes over the image corrupts code. */
+-            uint32_t op = out & 0x1FFFFFFF;
+-            if (op >= 0x0C000000u && op < 0x0C100000u) {
+-                for (int i = 0; i < 99; i++)
+-                    sh4_write32(cpu, out + i * 4, 0xFFFFFFFFu);
+-                sh4_write32(cpu, out + 0, 0x41000000u | g_disc_start_lba);
+-                sh4_write32(cpu, out + 99 * 4, 0x41000000u | g_disc_start_lba);
+-            }
++        printf("[BIOS] gdrom: GETTOC%s area %u -> out 0x%08X\n",
++               cmd == GDC_CMD_GETTOC2 ? "2" : "", p[0], p[1]);
++        gd_write_toc(cpu, p[0], p[1]);
++        g_gd.result[2] = 0;
++        g_gd.result[3] = 0;
++        break;
++    case GDC_CMD_DMA_READ_REQ: {
++        uint32_t fad = p[0] & 0xFFFFFFu;
++        uint32_t num = p[1];
++        g_gd.status = GD_CONTINUE;
++        g_gd.multi_sector = fad;
++        g_gd.multi_count  = num * GDC_SECTOR_SIZE;
++        g_gd.multi_total  = g_gd.multi_count;
++        g_gd.multi_offset = 0;
++        g_gd.result[2] = GDC_SECTOR_SIZE;
++        g_gd.result[3] = num > 0 ? 1 : 0;
++        printf("[BIOS] gdrom: DMA read request fad %u (0x%X) x%u\n", fad, fad, num);
++        break;
++    }
++    case GDC_CMD_INIT:
++        g_gd.multi_callback = 0;
++        g_gd.multi_count = 0;
++        g_gd.multi_offset = 0;
++        break;
++    case 27: { /* SEEK */
++        uint32_t fad = p[0] & 0xFFFFFFu;
++        g_gd.multi_sector = fad;
++        g_gd.cur_sector = fad;
++        printf("[BIOS] gdrom: seek fad %u\n", fad);
++        break;
++    }
++    case 25: /* READABORT */
++        g_gd.multi_count = 0;
++        g_gd.multi_offset = 0;
++        break;
++    case 30: /* REQ_MODE: fill the 16-byte mode block with sane defaults */
++        if (p[0]) {
++            sh4_write32(cpu, p[0] + 0, 0x20000000u);
++            sh4_write32(cpu, p[0] + 4, 0x00010000u);
++            sh4_write32(cpu, p[0] + 8, 0);
++            sh4_write32(cpu, p[0] + 12, 0);
+         }
+-        return 0;
+-    case 28: {  /* CD_CMD_DMAREAD_STREAM - param = { lba, count, mode }.
+-                 * There is no destination in the block: the drive DMAs into
+-                 * whatever buffer the driver set up, and the read runs until
+-                 * the count is exhausted or the stream is aborted. Record it
+-                 * and complete; the driver polls GetCmdStat for the end. */
+-        uint32_t lba   = sh4_read32(cpu, param);
+-        uint32_t count = sh4_read32(cpu, param + 4);
+-        uint32_t mode  = sh4_read32(cpu, param + 8);
+-        g_stream_open  = 1;
+-        g_stream_lba   = lba;
+-        g_stream_end   = lba + count;
+-        g_stream_bytes = 0;
+-        printf("[BIOS] gdrom: stream open lba %u (0x%X) x%u mode %u\n", lba, lba, count, mode);
+-        return 0;
+-    }
+-    case 27: {  /* CD_CMD_SEEK: param = { lba }. Repositions the head; the
+-                 * stream commands that follow read from here. */
+-        uint32_t lba = param ? sh4_read32(cpu, param) : 0;
+-        if (g_stream_open) g_stream_lba = lba;
+-        printf("[BIOS] gdrom: seek %u (0x%X)\n", lba, lba);
+-        return 0;
+-    }
+-    case 25:    /* CD_CMD_DMA_ABORT */
+-        g_stream_open = 0;
+-        return 0;
+-    case 29:    /* NOP */
+-    case 30:    /* REQ_MODE */
+-    case 31:    /* SET_MODE */
+-    case 33:    /* STOP */
++        break;
++    case 29: case 31: case 32: case 33: case 34: case 35: case 36:
+         if (logged < 24) {
+             logged++;
+             printf("[BIOS] gdrom: cmd %u accepted (no-op)\n", cmd);
+         }
+-        return 0;
+-    case 34:
+-    case 36:
+-        /* Media / file-system queries the driver issues between reads. */
+-        if (logged < 16) {
+-            logged++;
+-            printf("[BIOS] gdrom: cmd %u accepted (no-op)\n", cmd);
+-        }
+-        return 0;
++        break;
+     default: {
+-        /* An unhandled command is where a driver ends up retrying forever, and
+-         * the param pointer is usually a structure it wants filled. Show both -
+-         * the numbers say what to implement. Set DCRECOMP_GDROM=1. */
++        /* An unhandled command is where a driver ends up retrying forever,
++         * and the param pointer is usually a structure it wants filled. */
+         static int dump = -1;
+         if (dump < 0) dump = getenv("DCRECOMP_GDROM") ? 1 : 0;
+-        if (logged < 8) {
++        if (logged < 32) {
+             logged++;
+-            printf("[BIOS] gdrom: unhandled command %u (param 0x%08X)\n", cmd, param);
++            printf("[BIOS] gdrom: unhandled command %u (param 0x%08X)\n", cmd, p[0]);
+         }
+-        if (dump && param) {
++        if (dump) {
+             static unsigned shown = 0;
+             if (shown < 8) {
+                 shown++;
+-                printf("[BIOS] gdrom: cmd %u param struct:", cmd);
+-                for (int i = 0; i < 8; i++)
+-                    printf(" %08X", sh4_read32(cpu, param + i * 4));
++                printf("[BIOS] gdrom: cmd %u params:", cmd);
++                for (int i = 0; i < 4; i++) printf(" %08X", p[i]);
+                 printf("\n");
+             }
+         }
+-        return 0;
++        break;
+     }
+     }
++    if (g_gd.status == GD_BUSY)
++        g_gd.status = GD_COMPLETE;
++    g_gd.command = 0;
+ }
+ 
+ static int syscall_gdrom(SH4CPU *cpu) {
+     switch (cpu->r[7]) {
+     case 0: {   /* ReqCmd(cmd, param) -> request id, 0 on refusal */
++        uint32_t cmd = cpu->r[4], param = cpu->r[5];
+         static int reqlog = 0;
+-        if (reqlog < 8) {
++        if (reqlog < 16) {
+             reqlog++;
+-            printf("[BIOS] gdrom ReqCmd cmd=%u param=0x%08X\n", cpu->r[4], cpu->r[5]);
++            printf("[BIOS] gdrom ReqCmd cmd=%u param=0x%08X\n", cmd, param);
+         }
+-        g_gdc_last_id = g_gdc_next_id++;
+-        g_gdc_last_cmd = cpu->r[4];
+-        g_gdc_cmd_of_id[g_gdc_last_id % GDC_ID_SLOTS] = cpu->r[4];
+-        gdc_exec(cpu, cpu->r[4], cpu->r[5]);
+-        /* Tell the driver its command finished. It registered a completion
+-         * callback and is waiting on the drive's interrupt, so finishing
+-         * quietly leaves it waiting forever. */
+-        dc_gdrom_signal_complete(sh4_get_hardware());
+-        return (int)g_gdc_last_id;
+-    }
+-    case 1: {   /* GetCmdStat(id, stat[4]) -> status.
+-                 * DCRECOMP_GDROM=1 also dumps the driver's completion fields
+-                 * whenever they change, which is how the read path's state
+-                 * machine got pinned down. */
+-        if (getenv("DCRECOMP_GDROM")) {
+-            static uint32_t w_busy, w_done, w_cb, w_cnt;
+-            static int w_init = 0;
+-            uint32_t busy = sh4_read32(cpu, 0x0C862F44);
+-            uint32_t done = sh4_read32(cpu, 0x0C862F98);
+-            uint32_t cb   = sh4_read32(cpu, 0x0C862F90);
+-            uint32_t cnt  = sh4_read32(cpu, 0x0C863014);
+-            if (!w_init || busy != w_busy || done != w_done || cb != w_cb || cnt != w_cnt) {
+-                w_init = 1; w_busy = busy; w_done = done; w_cb = cb; w_cnt = cnt;
+-                printf("[GDCW] poll id %u: busy=%u done=%u cb=0x%08X cleanup=%u stat={%u,%#x}\n",
+-                       cpu->r[4], busy, done, cb, cnt,
+-                       cpu->r[5] ? sh4_read32(cpu, cpu->r[5]) : 0,
+-                       cpu->r[5] ? sh4_read32(cpu, cpu->r[5] + 4) : 0);
++        if (g_gd.status != GD_OK) {
++            if (reqlog < 32) {
++                reqlog++;
++                printf("[BIOS] gdrom ReqCmd cmd=%u refused (status %d)\n",
++                       cmd, g_gd.status);
+             }
++            return 0;
+         }
+-        /* The VCCD driver's poll treats 1 as "still processing" and
+-         * 0xFFFFFFFF as "this id has ended"; on the end it reads the
+-         * final status words (status 2 = completed) and runs its
+-         * completion path. Answering 2 for ever left its pump looping
+-         * and every read request waiting on a flag nothing set. */
++        for (int i = 0; i < 4; i++)
++            g_gd.params[i] = param ? sh4_read32(cpu, param + i * 4) : 0;
++        memset(g_gd.result, 0, sizeof g_gd.result);
++        if (g_gd.next_id == 0 || g_gd.next_id == 0xFFFFFFFFu)
++            g_gd.next_id = 1;
++        g_gd.last_id = g_gd.next_id++;
++        g_gd.status = GD_BUSY;
++        g_gd.command = cmd;
++        g_gd.multi_count = 0;
++        return (int)g_gd.last_id;
++    }
++    case 1: {   /* GetCmdStat(id, stat[4]) */
+         uint32_t id  = cpu->r[4];
+         uint32_t out = cpu->r[5];
+         if (out) {
+             for (int i = 0; i < 4; i++)
+-                sh4_write32(cpu, out + i * 4, 0);
+-        }
+-        if (id != g_gdc_reported_id) {
+-            g_gdc_reported_id = id;
+-            return 1;   /* PROCESSING once: keep the busy->done edge */
++                sh4_write32(cpu, out + i * 4, g_gd.result[i]);
+         }
+-        if (out) {
+-            sh4_write32(cpu, out + 0, 2);      /* command completed  */
+-            sh4_write32(cpu, out + 4, 0x3A);   /* end-of-stream code */
+-        }
+-        /* Streaming commands end as "id gone" (-1): the VCCD read path runs
+-         * its completion cleanup only on that answer. Everything else (INIT,
+-         * TOC, queries) is answered COMPLETED - INIT re-issues for ever on a
+-         * -1, which is what stalled the drive bring-up. */
+-        uint32_t cmd = g_gdc_cmd_of_id[id % GDC_ID_SLOTS];
+         if (getenv("DCRECOMP_GDROM")) {
+-            static int rlog = 0;
+-            if (rlog < 6) {
+-                rlog++;
+-                printf("[GDCW2] out=0x%08X wrote {%u,%#x} readback {%u,%#x}\n",
+-                       out, 2u, 0x3Au,
+-                       out ? sh4_read32(cpu, out) : 0,
+-                       out ? sh4_read32(cpu, out + 4) : 0);
+-            }
+-        }
+-        if (cmd == 28 || cmd == 37 || cmd == 38 || cmd == 39) {
+-            static int seen = 0;
+-            if (seen < 6) {
+-                seen++;
+-                printf("[BIOS] gdrom: poll id %u (cmd %u) -> ended, stat={%u,%#x} stream=%d\n",
+-                       id, cmd, out ? sh4_read32(cpu, out) : 0,
+-                       out ? sh4_read32(cpu, out + 4) : 0, g_stream_open);
+-            }
+-            return -1;
+-        }
+-        return 2;   /* COMPLETED */
+-    }
+-    case 2:     /* ExecServer - nothing to advance, we finish synchronously */
+-        return 0;
+-    case 6: {   /* gdc_dma_transfer(handle, { addr, len }): hand the driver the
+-                 * next stretch of the open stream. This is how a streaming
+-                 * read actually moves data - the command block has no
+-                 * destination of its own. */
+-        static int xlog = 0;
+-        uint32_t addr = cpu->r[5] ? sh4_read32(cpu, cpu->r[5]) : 0;
+-        uint32_t len  = cpu->r[5] ? sh4_read32(cpu, cpu->r[5] + 4) : 0;
+-        if (!g_stream_open) {
+-            if (xlog < 4) { xlog++; printf("[BIOS] gdrom: dma xfer with no stream (hnd %u)\n", cpu->r[4]); }
+-            return -1;
+-        }
+-        if (len && addr) {
+-            uint32_t sectors = (len + GDC_SECTOR_SIZE - 1) / GDC_SECTOR_SIZE;
+-            if (g_stream_lba + sectors > g_stream_end)
+-                sectors = g_stream_end > g_stream_lba ? g_stream_end - g_stream_lba : 0;
+-            if (xlog < 12) {
+-                xlog++;
+-                printf("[BIOS] gdrom: dma xfer lba %u x%u -> 0x%08X (%u bytes)\n",
+-                       g_stream_lba, sectors, addr, len);
+-            }
+-            if (sectors) {
+-                gdc_read_sectors(cpu, g_stream_lba, sectors, addr);
+-                g_stream_lba   += sectors;
+-                g_stream_bytes += sectors * GDC_SECTOR_SIZE;
++            static uint32_t prev_st = 0xFFFFFFFFu, prev_cnt = 0xFFFFFFFFu;
++            if (g_gd.status != prev_st || g_gd.multi_count != prev_cnt) {
++                prev_st = g_gd.status; prev_cnt = g_gd.multi_count;
++                printf("[GDCW] poll id %u: status=%d remain=%u res={%u,%#x,%u,%u}\n",
++                       id, g_gd.status, g_gd.multi_count,
++                       g_gd.result[0], g_gd.result[1],
++                       g_gd.result[2], g_gd.result[3]);
+             }
+         }
++        if (g_gd.status == GD_OK || g_gd.status == GD_BUSY)
++            return g_gd.status;
++        if (id != g_gd.last_id)
++            return GD_OK;
++        int rc = g_gd.status;
++        if (g_gd.status == GD_CONTINUE && g_gd.multi_count == 0) {
++            g_gd.status = GD_COMPLETE;
++            g_gd.result[3] = 0;
++        } else if (g_gd.status != GD_CONTINUE) {
++            g_gd.status = GD_OK;
++            g_gd.last_id = 0xFFFFFFFFu;
++        }
++        return rc;
++    }
++    case 2:     /* ExecServer: run the queued command once */
++        if (g_gd.status == GD_BUSY)
++            gdc_exec_command(cpu);
+         return 0;
+-    }
+     case 3:     /* InitSystem */
+-        g_gdc_next_id = 1;
++        gd_reset_state();
+         return 0;
+-    case 4:     /* GetDrvStat(stat[2]): standby, and a GD-ROM in the drive */
++    case 4:     /* GetDrvStat(stat[2]) */
++        {
++            const char *btenv = getenv("DCRECOMP_GD_BT");
++            static int btcnt = 0;
++            if (btenv && btcnt < atoi(btenv)) {
++                void *fr[48]; int n;
++                btcnt++;
++                n = backtrace(fr, 48);
++                printf("[GDBT] #%d r4=%08X r15=%08X pr=%08X", btcnt, cpu->r[4], cpu->r[15], cpu->pr);
++                for (int i = 0; i < n; i++) printf(" %p", fr[i]);
++                printf("\n"); fflush(stdout);
++            }
++        }
+         if (cpu->r[4]) {
+             /* Drive status: 0 busy, 1 pause, 2 standby, 3 play, 4 seek,
+              * 5 scan, 6 open, 7 no disc, 8 retry, 9 error.
+              * Disc type: 0x00 CDDA, 0x10 CDROM, 0x20 XA, 0x30 CDI, 0x80 GDROM. */
++            int busy = (g_gd.status == GD_CONTINUE || g_gd.status == GD_BUSY);
+             static int dlog = 0;
+-            if (dlog < 6) {
++            if (dlog < 10) {
+                 dlog++;
+-                printf("[BIOS] gdrom: drvstat -> %d (stream %d)\n",
+-                       g_stream_open ? 0 : 2, g_stream_open);
++                printf("[BIOS] gdrom: drvstat -> %d (status %d)\n",
++                       busy ? 0 : 2, g_gd.status);
+             }
+-            sh4_write32(cpu, cpu->r[4], g_stream_open ? 0 : 2);
+-            /* 0 busy while a stream is open (the VCCD completion poll only
+-             * runs its callback on busy or open), 2 standby when idle. */
++            { const char *ds = getenv("DCRECOMP_DRVSTAT");
++              int st = busy ? 0 : 2;
++              if (ds) st = atoi(ds);
++              sh4_write32(cpu, cpu->r[4], (uint32_t)st); }
+             sh4_write32(cpu, cpu->r[4] + 4, 0x80); /* GD-ROM */
+         }
+         return 0;
++    case 5: {   /* G1_DMA_END(callback, arg): register the completion callback.
++                 * With a DMA transfer just finished the BIOS enters the callback
++                 * right away (Flycast's "2K sports" hack): the callback's rts
++                 * returns to the syscall's caller, i.e. the GD ISR continues. */
++        g_gd.multi_callback = cpu->r[4];
++        g_gd.multi_callback_arg = cpu->r[5];
++        if (getenv("DCRECOMP_GDROM")) {
++            static int gl = 0;
++            if (gl < 12) {
++                gl++;
++                printf("[BIOS] gdrom: G1_DMA_END cb=0x%08X arg=0x%08X ended=%d\n",
++                       cpu->r[4], cpu->r[5], g_gd.dma_trans_ended);
++            }
++        }
++        if (g_gd.multi_callback != 0 && g_gd.dma_trans_ended) {
++            g_gd.dma_trans_ended = 0;
++            printf("[BIOS] gdrom: G1_DMA_END invoke cb=0x%08X arg=0x%08X irq=%d\n",
++                   g_gd.multi_callback, g_gd.multi_callback_arg, ncaa_in_irq_call());
++            cpu->r[4] = g_gd.multi_callback_arg;
++            cpu->pc = g_gd.multi_callback;
++            { static int dbg = 0;
++              int trace = (dbg < 2 && getenv("DCRECOMP_GDTRACE"));
++              uint32_t ring[32]; int ri = 0;
++              if (trace) { dbg++; printf("[GDTR] enter cb 0x%08X r15=%08X pr=%08X\n", cpu->pc, cpu->r[15], cpu->pr); }
++              ring[ri++ & 31] = cpu->pc;
++              sh4_call_indirect(cpu);   /* callback; returns at its rts */
++              /* Generated rts leaves pc at the rts and expects the run loop to
++               * continue at pr (main.c does the same), so follow pr at each
++               * step up the abandoned call chain until an rte or a context
++               * switch longjmps out. */
++              for (int guard = 0; guard < 4096; guard++) {
++                  uint32_t next = cpu->pr;
++                  if (next == 0 || next == 0xFFFFFFFFu) break;
++                  if (next < 0x0C000000u || next >= 0x8D000000u) {
++                      printf("[GDTR] illegal return pc=%08X r15=%08X steps=%d; ring:", next, cpu->r[15], guard);
++                      for (int k = 0; k < 32 && k < ri; k++)
++                          printf(" %08X", ring[(ri - 1 - k) & 31]);
++                      printf("\n"); fflush(stdout);
++                      break;
++                  }
++                  if (trace && guard < 30) printf("[GDTR] step %d pc=%08X r15=%08X pr=%08X\n", guard, next, cpu->r[15], cpu->pr);
++                  ring[ri++ & 31] = next;
++                  cpu->pc = next;
++                  sh4_call_indirect(cpu);
++              }
++              if (trace) printf("[GDTR] chain done pc=%08X r15=%08X pr=%08X\n", cpu->pc, cpu->r[15], cpu->pr);
++            }
++        }
++        return 0;
++    }
++    case 6: {   /* gdc_dma_transfer(handle, { buffer, size }) */
++        static int xlog = 0;
++        uint32_t addr = cpu->r[5] ? sh4_read32(cpu, cpu->r[5]) : 0;
++        uint32_t len  = cpu->r[5] ? sh4_read32(cpu, cpu->r[5] + 4) : 0;
++        if (g_gd.status != GD_CONTINUE || len == 0 || len > g_gd.multi_count) {
++            if (xlog < 8) {
++                xlog++;
++                printf("[BIOS] gdrom: dma xfer refused (status %d, len %u, remain %u)\n",
++                       g_gd.status, len, g_gd.multi_count);
++            }
++            return GD_ERR;
++        }
++        if (xlog < 16) {
++            xlog++;
++            printf("[BIOS] gdrom: dma xfer fad %u -> 0x%08X (%u bytes, %u left)\n",
++                   g_gd.multi_sector, addr, len, g_gd.multi_count);
++        }
++        gd_multi_xfer(cpu, addr, len);
++        return GD_OK;
++    }
++    case 7: {   /* check DMA transfer: write remaining byte count */
++        uint32_t out = cpu->r[5];
++        if (out) sh4_write32(cpu, out, g_gd.multi_count);
++        return g_gd.status == GD_CONTINUE ? GD_OK : GD_BUSY;
++    }
++    case 8: {   /* read abort */
++        uint32_t id = cpu->r[4];
++        if (id == g_gd.last_id &&
++            (g_gd.status == GD_CONTINUE || g_gd.status == GD_BUSY ||
++             g_gd.status == GD_COMPLETE)) {
++            g_gd.multi_count = 0;
++            g_gd.multi_offset = 0;
++            return GD_OK;
++        }
++        return GD_ERR;
++    }
+     default:
+         return 0;
+     }
+ }
+ 
+-
+ /* DCRECOMP_SYSCALL=1: name every BIOS syscall vector the game reaches, with the
+  * arguments in r4-r7, so a call the runtime does not implement - or answers
+  * with 0 - is visible instead of silently returning. */
+@@ -519,6 +675,23 @@
+      * instead of through the vector table; same r4-r7 convention. */
+     if (vec == 0x8C0010F0u)
+         vec = BIOS_VEC_GDROM;
++    if (vec == BIOS_VEC_RTE) {
++        extern void sh4_rte_exit(SH4CPU *cpu);
++        if (syscall_trace_on())
++            printf("[SYSCALL] vec=0x8C000010 spc=0x%08X ssr=0x%08X (rte trampoline)\n",
++                   cpu->spc, cpu->ssr);
++        cpu->sr = cpu->ssr;
++        cpu->pc = cpu->spc;
++        sh4_rte_exit(cpu);
++        return true;
++    }
++    if (vec == BIOS_VEC_EXTRA) {
++        if (syscall_trace_on())
++            printf("[SYSCALL] vec=0x8C0000E0 pr=0x%08X r4=0x%08X r5=0x%08X r6=0x%08X r7=0x%08X (stub)\n",
++                   cpu->pr, cpu->r[4], cpu->r[5], cpu->r[6], cpu->r[7]);
++        cpu->r[0] = 0;
++        return true;
++    }
+     if (vec < BIOS_VEC_FIRST || vec > BIOS_VEC_LAST)
+         return false;
+ 

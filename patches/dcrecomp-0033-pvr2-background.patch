@@ -1,0 +1,113 @@
+--- a/src/hal/pvr2_render.c
++++ b/src/hal/pvr2_render.c
+@@ -1135,6 +1135,100 @@
+     g_last_tex = -1; g_last_shadow = -1;
+ }
+ 
++
++/* ---- PVR2 background polygon (Flycast FillBGP) -------------------------
++ * The TA's background surface is a strip of ISP/TSP/TCW + 3 vertices stored in
++ * VRAM at (PARAM_BASE & 0xF00000) + ISP_BACKGND_T.tag_address*4; it is drawn
++ * first with DepthMode ALWAYS and CullMode NONE at depth ISP_BACKGND_D. */
++static void draw_background(void) {
++    const uint8_t *vram = sh4_get_vram_ptr();
++    if (!vram) return;
++    uint32_t pb = dc_hw_pvr_reg(0x005F8020);
++    uint32_t bgt = dc_hw_pvr_reg(0x005F808C);
++    uint32_t bgd = dc_hw_pvr_reg(0x005F8088);
++    uint32_t tag_offset = bgt & 7;
++    uint32_t tag_address = (bgt >> 3) & 0x1FFFFF;
++    uint32_t skip = (bgt >> 24) & 7;
++    uint32_t shadow = (bgt >> 27) & 1;
++    uint32_t strip_base = (((pb & 0xF00000u) + tag_address * 4u) & 0x7FFFFFu);
++    uint32_t strip_vs = (3u + skip) * 4u;
++    uint32_t shad = dc_hw_pvr_reg(0x005F8074);
++    if (((shad >> 8) & 1) && shadow) strip_vs += skip * 4u;
++    strip_vs *= 4u;
++    uint32_t vertex_ptr = strip_base + tag_offset * strip_vs + 3 * 4;
++    if (strip_base + 16 > DC_VRAM_SIZE || vertex_ptr + 2 * strip_vs + 16 > DC_VRAM_SIZE)
++        return;
++    uint32_t isp, tsp, tcw;
++    memcpy(&isp, vram + strip_base, 4);
++    memcpy(&tsp, vram + strip_base + 4, 4);
++    memcpy(&tcw, vram + strip_base + 8, 4);
++    if (isp == 0 && tsp == 0 && tcw == 0) return;
++
++    PVR2Material m;
++    memset(&m, 0, sizeof(m));
++    m.tsp = tsp;
++    m.tcw = tcw;
++    int textured = (int)((isp >> 25) & 1);
++    m.textured = textured;
++    m.pcw = ((isp >> 22) & 1) | (((isp >> 23) & 1) << 1) |
++            (((isp >> 24) & 1) << 2) | ((uint32_t)textured << 3) |
++            (shadow << 7);
++    m.isp = (isp & ~(7u << 29) & ~(3u << 27)) | (7u << 29); /* DepthMode ALWAYS, no cull */
++
++    PVR2RenderVertex q[4];
++    memset(q, 0, sizeof(q));
++    for (int i = 0; i < 3; i++) {
++        const uint8_t *vp = vram + vertex_ptr + (uint32_t)i * strip_vs;
++        memcpy(&q[i].x, vp, 4); memcpy(&q[i].y, vp + 4, 4); memcpy(&q[i].z, vp + 8, 4);
++        const uint8_t *p = vp + 12;
++        if (textured) {
++            if ((isp >> 22) & 1) {
++                uint32_t uv; memcpy(&uv, p, 4);
++                uint32_t ub = (uv & 0xFFFF) << 16, vb = (uv >> 16) << 16;
++                memcpy(&q[i].u, &ub, 4); memcpy(&q[i].v, &vb, 4); p += 4;
++            } else {
++                memcpy(&q[i].u, p, 4); memcpy(&q[i].v, p + 4, 4); p += 8;
++            }
++        }
++        uint32_t col; memcpy(&col, p, 4); p += 4;
++        q[i].a = ((col >> 24) & 0xFF) / 255.0f;
++        q[i].r = ((col >> 16) & 0xFF) / 255.0f;
++        q[i].g = ((col >> 8) & 0xFF) / 255.0f;
++        q[i].b = (col & 0xFF) / 255.0f;
++        if ((isp >> 24) & 1) { /* Offset colour */
++            uint32_t oc; memcpy(&oc, p, 4);
++            q[i].or_ = ((oc >> 16) & 0xFF) / 255.0f;
++            q[i].og_ = ((oc >> 8) & 0xFF) / 255.0f;
++            q[i].ob_ = (oc & 0xFF) / 255.0f;
++            q[i].oa_ = ((oc >> 24) & 0xFF) / 255.0f;
++        }
++        q[i].mat = -1;
++    }
++    union { uint32_t u; float f; } d; d.u = bgd;
++    float bg_depth = d.f - 1e-6f;
++    if (!(bg_depth > 1e-11f)) bg_depth = 1e-11f;
++    q[0].z = q[1].z = q[2].z = bg_depth;
++    float scale_x = ((dc_hw_pvr_reg(0x005F80F4) >> 16) & 1) ? 2.0f : 1.0f;
++    if (!textured) {
++        q[0].x = -256.0f * scale_x; q[0].y = 0.0f;
++        q[1].x = 896.0f * scale_x;  q[1].y = 0.0f;
++        q[2].x = q[0].x;            q[2].y = 480.0f;
++        q[3] = q[2]; q[3].x = q[1].x;
++    } else {
++        if (q[2].x == q[1].x) { q[2].x = q[0].x; q[2].u = q[0].u; }
++        float deltaU = (q[1].u - q[0].u) * 0.4f;
++        q[0].x -= 256.0f; q[0].u -= deltaU;
++        q[1].x += 256.0f; q[1].u += deltaU;
++        q[2].x -= 256.0f; q[2].u -= deltaU;
++        q[0].x *= scale_x; q[1].x *= scale_x; q[2].x *= scale_x;
++        q[3] = q[2]; q[3].x = q[1].x; q[3].u = q[1].u;
++    }
++    PVR2RenderVertex tri[6] = { q[0], q[1], q[2], q[0], q[2], q[3] };
++    glBufferData(GL_ARRAY_BUFFER, sizeof(tri), tri, GL_STREAM_DRAW);
++    set_material_state(&m, -1, PVR2_LIST_OPAQUE, -1.0f);
++    glDrawArrays(GL_TRIANGLES, 0, 6);
++}
++
+ void pvr2_render_frame(void) {
+     g_frame_stamp++;
+     if (!g_frame_stamp) {
+@@ -1207,6 +1301,9 @@
+     glEnable(GL_STENCIL_TEST);
+     glStencilOp(GL_KEEP, GL_KEEP, GL_REPLACE);
+ 
++    /* PVR2 background polygon (strip from VRAM), drawn before all lists. */
++    draw_background();
++
+     /* Opaque and punch-through lists first (they write the shadow flag). */
+     {
+         int draw_order[] = { PVR2_LIST_OPAQUE, PVR2_LIST_PUNCHTHRU };

@@ -1,0 +1,171 @@
+diff --git a/src/hal/pvr2_ta.c b/src/hal/pvr2_ta.c
+--- a/src/hal/pvr2_ta.c
++++ b/src/hal/pvr2_ta.c
+@@ -12,6 +12,19 @@
+ #include <string.h>
+ #include <stdio.h>
+ 
++/* 0064: Flycast float_to_satu8 - float vertex/intensity/face colours are
++ * saturated to [0,1] (NaN -> 1) before use. Intensity is clamped before the
++ * multiply and the face colour is clamped too, matching Flycast
++ * vert_face_base_color; unclamped values blow out to white/cyan (e.g. the SEGA
++ * loading-splash background and the football leather). */
++static float ta_sat01(float v)
++{
++    if (!(v == v)) return 1.0f;
++    if (v < 0.0f) return 0.0f;
++    if (v > 1.0f) return 1.0f;
++    return v;
++}
++
+ static struct {
+     /* Current polygon header state */
+     uint32_t pcw;
+@@ -348,22 +361,22 @@
+     if (col_type == 2 || col_type == 3) {
+         union { uint32_t u; float f; } c;
+         if (size >= 64) {
+-            c.u = data[8];  g_ta.face_a = c.f;
+-            c.u = data[9];  g_ta.face_r = c.f;
+-            c.u = data[10]; g_ta.face_g = c.f;
+-            c.u = data[11]; g_ta.face_b = c.f;
++            c.u = data[8];  g_ta.face_a = ta_sat01(c.f);
++            c.u = data[9];  g_ta.face_r = ta_sat01(c.f);
++            c.u = data[10]; g_ta.face_g = ta_sat01(c.f);
++            c.u = data[11]; g_ta.face_b = ta_sat01(c.f);
+             if (offset_bit && !volume_bit) {
+                 /* Type 2 header: base colour at data[8..11], offset at data[12..15] */
+-                c.u = data[12]; g_ta.face_oa = c.f;
+-                c.u = data[13]; g_ta.face_or = c.f;
+-                c.u = data[14]; g_ta.face_og = c.f;
+-                c.u = data[15]; g_ta.face_ob = c.f;
++                c.u = data[12]; g_ta.face_oa = ta_sat01(c.f);
++                c.u = data[13]; g_ta.face_or = ta_sat01(c.f);
++                c.u = data[14]; g_ta.face_og = ta_sat01(c.f);
++                c.u = data[15]; g_ta.face_ob = ta_sat01(c.f);
+             }
+         } else {
+-            c.u = data[4]; g_ta.face_a = c.f;
+-            c.u = data[5]; g_ta.face_r = c.f;
+-            c.u = data[6]; g_ta.face_g = c.f;
+-            c.u = data[7]; g_ta.face_b = c.f;
++            c.u = data[4]; g_ta.face_a = ta_sat01(c.f);
++            c.u = data[5]; g_ta.face_r = ta_sat01(c.f);
++            c.u = data[6]; g_ta.face_g = ta_sat01(c.f);
++            c.u = data[7]; g_ta.face_b = ta_sat01(c.f);
+         }
+     }
+ }
+@@ -402,10 +415,10 @@
+         c.u = data[1]; v.x = c.f;
+         c.u = data[2]; v.y = c.f;
+         c.u = data[3]; v.z = c.f;
+-        c.u = data[4]; v.a = c.f;
+-        c.u = data[5]; v.r = c.f;
+-        c.u = data[6]; v.g = c.f;
+-        c.u = data[7]; v.b = c.f;
++        c.u = data[4]; v.a = ta_sat01(c.f);
++        c.u = data[5]; v.r = ta_sat01(c.f);
++        c.u = data[6]; v.g = ta_sat01(c.f);
++        c.u = data[7]; v.b = ta_sat01(c.f);
+         break;
+ 
+     case 2: /* Non-textured, intensity */
+@@ -413,7 +426,7 @@
+         c.u = data[2]; v.y = c.f;
+         c.u = data[3]; v.z = c.f;
+         c.u = data[6]; {
+-            float intensity = c.f;
++            float intensity = ta_sat01(c.f);
+             v.r = g_ta.face_r * intensity;
+             v.g = g_ta.face_g * intensity;
+             v.b = g_ta.face_b * intensity;
+@@ -449,14 +462,14 @@
+         c.u = data[4]; v.u = c.f;
+         c.u = data[5]; v.v = c.f;
+         /* Colors in second 32 bytes (data[8..11]), offset in data[12..15] */
+-        c.u = data[8];  v.a = c.f;
+-        c.u = data[9];  v.r = c.f;
+-        c.u = data[10]; v.g = c.f;
+-        c.u = data[11]; v.b = c.f;
+-        c.u = data[12]; v.oa_ = c.f;
+-        c.u = data[13]; v.or_ = c.f;
+-        c.u = data[14]; v.og_ = c.f;
+-        c.u = data[15]; v.ob_ = c.f;
++        c.u = data[8];  v.a = ta_sat01(c.f);
++        c.u = data[9];  v.r = ta_sat01(c.f);
++        c.u = data[10]; v.g = ta_sat01(c.f);
++        c.u = data[11]; v.b = ta_sat01(c.f);
++        c.u = data[12]; v.oa_ = ta_sat01(c.f);
++        c.u = data[13]; v.or_ = ta_sat01(c.f);
++        c.u = data[14]; v.og_ = ta_sat01(c.f);
++        c.u = data[15]; v.ob_ = ta_sat01(c.f);
+         break;
+ 
+     case 6: /* Textured, float RGBA, 16-bit UV (64-byte) */
+@@ -466,14 +479,14 @@
+         v.u = uv_half_to_float((uint16_t)(data[4] >> 16));
+         v.v = uv_half_to_float((uint16_t)(data[4] & 0xFFFF));
+         /* Colors in second 32 bytes (data[8..11]), offset in data[12..15] */
+-        c.u = data[8];  v.a = c.f;
+-        c.u = data[9];  v.r = c.f;
+-        c.u = data[10]; v.g = c.f;
+-        c.u = data[11]; v.b = c.f;
+-        c.u = data[12]; v.oa_ = c.f;
+-        c.u = data[13]; v.or_ = c.f;
+-        c.u = data[14]; v.og_ = c.f;
+-        c.u = data[15]; v.ob_ = c.f;
++        c.u = data[8];  v.a = ta_sat01(c.f);
++        c.u = data[9];  v.r = ta_sat01(c.f);
++        c.u = data[10]; v.g = ta_sat01(c.f);
++        c.u = data[11]; v.b = ta_sat01(c.f);
++        c.u = data[12]; v.oa_ = ta_sat01(c.f);
++        c.u = data[13]; v.or_ = ta_sat01(c.f);
++        c.u = data[14]; v.og_ = ta_sat01(c.f);
++        c.u = data[15]; v.ob_ = ta_sat01(c.f);
+         break;
+ 
+     case 7: /* Textured, intensity, 32-bit UV */
+@@ -483,14 +496,14 @@
+         c.u = data[4]; v.u = c.f;
+         c.u = data[5]; v.v = c.f;
+         c.u = data[6]; {
+-            float intensity = c.f;
++            float intensity = ta_sat01(c.f);
+             v.r = g_ta.face_r * intensity;
+             v.g = g_ta.face_g * intensity;
+             v.b = g_ta.face_b * intensity;
+             v.a = g_ta.face_a;
+         }
+         c.u = data[7]; {
+-            float oi = c.f;
++            float oi = ta_sat01(c.f);
+             v.or_ = g_ta.face_or * oi;
+             v.og_ = g_ta.face_og * oi;
+             v.ob_ = g_ta.face_ob * oi;
+@@ -505,14 +518,14 @@
+         v.u = uv_half_to_float((uint16_t)(data[4] >> 16));
+         v.v = uv_half_to_float((uint16_t)(data[4] & 0xFFFF));
+         c.u = data[6]; {
+-            float intensity = c.f;
++            float intensity = ta_sat01(c.f);
+             v.r = g_ta.face_r * intensity;
+             v.g = g_ta.face_g * intensity;
+             v.b = g_ta.face_b * intensity;
+             v.a = g_ta.face_a;
+         }
+         c.u = data[7]; {
+-            float oi = c.f;
++            float oi = ta_sat01(c.f);
+             v.or_ = g_ta.face_or * oi;
+             v.og_ = g_ta.face_og * oi;
+             v.ob_ = g_ta.face_ob * oi;
+@@ -532,7 +545,7 @@
+         c.u = data[2]; v.y = c.f;
+         c.u = data[3]; v.z = c.f;
+         c.u = data[4]; {
+-            float intensity = c.f;
++            float intensity = ta_sat01(c.f);
+             v.r = g_ta.face_r * intensity;
+             v.g = g_ta.face_g * intensity;
+             v.b = g_ta.face_b * intensity;

@@ -1,0 +1,26 @@
+--- a/src/hal/dc_hardware.c
++++ b/src/hal/dc_hardware.c
+@@ -566,6 +566,13 @@
+                             if (ch2_log <= 20)
+                                 printf("[CH2-DMA] Texture upload: %u bytes to VRAM[0x%06X]\n",
+                                        copy_len, vram_offset);
++                            { if (getenv("DCRECOMP_TEXPROBE")) {
++                                extern uint32_t sh4_debug_pc(void);
++                                uint32_t *w = (uint32_t *)(ram + src_offset);
++                                printf("[TEXPROBE] vram=0x%06X len=%u src=0x%08X pc=0x%08X w=%08X %08X %08X %08X\n",
++                                       vram_offset, copy_len, c2d_src, sh4_debug_pc(),
++                                       w[0], w[1], w[2], w[3]);
++                              } }
+                         }
+                     } else if (dest_phys >= DC_VRAM_BASE && dest_phys < DC_VRAM_BASE + DC_VRAM_SIZE) {
+                         /* DMA to VRAM (direct) */
+--- a/src/recompiler/sh4_cpu.c
++++ b/src/recompiler/sh4_cpu.c
+@@ -553,6 +553,7 @@
+     g_cpu_ref = cpu;
+ }
+ 
++uint32_t sh4_debug_pc(void) { return g_cpu_ref ? g_cpu_ref->pc : 0; }
+ uint8_t *sh4_get_ram_ptr(void) {
+     return g_cpu_ref ? g_cpu_ref->ram : NULL;
+ }

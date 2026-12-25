@@ -1,0 +1,30 @@
+--- a/src/hal/dc_hardware.c
++++ b/src/hal/dc_hardware.c
+@@ -1727,6 +1727,27 @@
+             g_arm7_wired = true;
+         }
+         arm7_set_reset(&g_arm7, false);
++        /* Let the driver boot while it would on hardware. The SH-4's own code
++         * spends ~2M loop iterations (~20 ms) here before it touches sound RAM
++         * again, and real hardware runs the ARM7 through those milliseconds.
++         * Virtual time only advances on SH-4 memory accesses, so a pure spin
++         * loop gives the ARM7 no time at all: the SH-4 then writes the sample
++         * table (0x14180) before the driver's start-up clear of
++         * 0x13000-0x18000 wipes it. Run the boot synchronously, bounded, until
++         * it reaches its main loop. */
++        if (!getenv("DCRECOMP_NO_ARM7_BOOT")) {
++            g_in_arm7 = 1;
++            for (int _b = 0; _b < 60 && g_arm7.running; _b++) {
++                arm7_run(&g_arm7, 4000);
++                uint32_t _pc = g_arm7.r[15];
++                if (_pc >= 0x194u && _pc < 0x240u) {
++                    printf("[AICA] ARM7 booted its driver (%llu instrs)\n",
++                           (unsigned long long)g_arm7.instructions);
++                    break;
++                }
++            }
++            g_in_arm7 = 0;
++        }
+         printf("[AICA] sound processor released - running its driver\n");
+         sh4_aica_arm_released();
+     } else if (off == AICA_ARM_RESET_OFF && (val & 1)) {

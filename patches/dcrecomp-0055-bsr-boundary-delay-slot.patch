@@ -1,0 +1,57 @@
+--- a/tools/static_recompile.py
++++ b/tools/static_recompile.py
+@@ -164,7 +164,7 @@
+         self._collect_boundary_slot_mids()
+ 
+     def _collect_boundary_slot_mids(self):
+-        """jsr/bsrf whose delay slot is the first instruction of the next
++        """jsr/bsrf/bsr whose delay slot is the first instruction of the next
+         function. The emitter runs that slot inline before the call and then
+         continues at slot+2, so slot+2 has to be an entry of the next
+         function (mid entry: switch label + wrapper)."""
+@@ -179,7 +179,8 @@
+                 continue
+             op = self.read_u16(off)
+             code, is_branch, target, has_delay = self.recompile_instruction(op, end - 2)
+-            if not (has_delay and ("jsr" in code or "bsrf" in code)):
++            if not (has_delay and ("jsr" in code or "bsrf" in code or
++                                   ("bsr" in code and isinstance(target, int)))):
+                 continue
+             if end not in self.functions:
+                 continue
+@@ -1431,20 +1432,29 @@
+             # 0011 boundary delay-slot call: the slot lives in the next
+             # function, so the fall-through runs it - but the call must
+             # still happen first or the branch disappears.
+-            if has_delay and ("jsr" in code or "bsrf" in code):
++            if has_delay and ("jsr" in code or "bsrf" in code or
++                              ("bsr" in code and isinstance(target, int))):
+                 _bafter = getattr(self, 'boundary_slot_after', {}).get(pc)
+                 if _bafter:
+                     _dpc = self.offset_to_addr(offset + 2)
+                     _dcode, _, _, _ = self.recompile_instruction(
+                         self.read_u16(offset + 2), _dpc)
++                    _is_jsr = ("jsr" in code or "bsrf" in code)
+                     lines.append("    {")
+                     lines.append(f"        {code}")
+-                    lines.append("        uint32_t _ds_tgt = cpu->pc;")
+-                    lines.append(f"        cpu->pc = 0x{_dpc:08X}u;")
+-                    lines.append(f"        {_dcode} /* delay slot (boundary, before the call) */")
+-                    lines.append("        cpu->pc = _ds_tgt;")
++                    if _is_jsr:
++                        lines.append("        uint32_t _ds_tgt = cpu->pc;")
++                        lines.append(f"        cpu->pc = 0x{_dpc:08X}u;")
++                        lines.append(f"        {_dcode} /* delay slot (boundary, before the call) */")
++                        lines.append("        cpu->pc = _ds_tgt;")
++                    else:
++                        lines.append(f"        cpu->pc = 0x{_dpc:08X}u;")
++                        lines.append(f"        {_dcode} /* delay slot (boundary, before the call) */")
+                     lines.append("    }")
+-                    lines.append("    sh4_call_indirect(cpu);")
++                    if _is_jsr:
++                        lines.append("    sh4_call_indirect(cpu);")
++                    else:
++                        lines.append(f"    func_{target:08X}(cpu); /* bsr (boundary delay slot) */")
+                     lines.append(f"    func_{_bafter:08X}(cpu); /* resume after the boundary delay slot */")
+                     lines.append("    return;")
+                 else:

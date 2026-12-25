@@ -1,0 +1,32 @@
+--- a/src/hal/pvr2_render.c
++++ b/src/hal/pvr2_render.c
+@@ -1103,6 +1103,29 @@
+     if (list == PVR2_LIST_PUNCHTHRU || list == PVR2_LIST_TRANS) zf = GL_GEQUAL;
+     if (list == PVR2_LIST_PUNCHTHRU) zwrite = 1;
+     if (list == PVR2_LIST_TRANS) zwrite = 0;
++    /* 0074 trans depth offset: translucent decals that lie exactly on an
++     * opaque surface (the endzone word tiles over the grass/red base strip at
++     * the same depth) tie the base depth and lose in patches to float
++     * interpolation noise, leaving holes of bare turf. Nudge those tiles
++     * slightly toward the viewer (larger depth = nearer with GEQUAL) so coplanar
++     * decals always win the >= compare.
++     *
++     * Scope it to the packed-colour polygon path (PCW col_type 0): the
++     * endzone word quads come through the 2D/sprite pipeline, while the
++     * facemask cage meshes share the same translucent TSP 9431A4ED but are
++     * model-pipeline geometry with float colours (col_type 2). Offsetting the
++     * mask bars by a full offset pushed them in front of the helmet shell (the
++     * mask showed through the helmet from behind). VRAM address is no use as a
++     * key: the word tiles sit at different addresses per stadium (0x561000..
++     * 0x579000 vs 0x5FF000..0x635000) and the mask atlases interleave. */
++    int ez_decal = (list == PVR2_LIST_TRANS && m && m->tsp == 0x9431A4EDu &&
++                    ((m->pcw >> 4) & 3) == 0);
++    if (ez_decal) {
++        glEnable(GL_POLYGON_OFFSET_FILL);
++        glPolygonOffset(16.0f, 8192.0f);
++    } else {
++        glDisable(GL_POLYGON_OFFSET_FILL);
++    }
+     if (cull != g_last_cull) {
+         if (cull == GL_NONE) glDisable(GL_CULL_FACE);
+         else { glEnable(GL_CULL_FACE); glCullFace(cull); }

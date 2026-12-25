@@ -1,0 +1,13 @@
+--- a/src/hal/dc_hardware.c
++++ b/src/hal/dc_hardware.c
+@@ -1061,6 +1061,10 @@
+                         resp[2] = (uint32_t)ctrl->buttons
+                                 | ((uint32_t)ctrl->rtrig << 16)
+                                 | ((uint32_t)ctrl->ltrig << 24);
++                        /* DCRECOMP_PAD=<hex mask>: hold those controller bits
++                         * (active low) - lets a scripted boot skip a title wait. */
++                        { const char *pe = getenv("DCRECOMP_PAD");
++                          if (pe) resp[2] &= ~(uint32_t)strtoul(pe, NULL, 0); }
+                         /* Condition data word 2:
+                          * bits[7:0]   = joystick X (0=left, 128=center, 255=right)
+                          * bits[15:8]  = joystick Y (0=up, 128=center, 255=down)

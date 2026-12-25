@@ -1,0 +1,83 @@
+--- a/src/hal/dc_hardware.c
++++ b/src/hal/dc_hardware.c
+@@ -944,6 +944,8 @@
+ #define AICA_INT_TIMER_A  6
+ 
+ static unsigned g_timer_a_fires;   /* Timer A overflows, ever */
++static unsigned g_timer_a_pending; /* overflows not yet serviced by the ARM7 */
++static uint32_t g_timer_a_reload; /* TIMA reload value the driver writes on each FIQ */
+ static unsigned g_aica_keyons;   /* channels actually started, ever */
+ static uint32_t g_aica_regs[AICA_REG_SIZE / 4];
+ static ARM7     g_arm7;
+@@ -1592,14 +1594,45 @@
+     last_us = now_us;
+ 
+     uint32_t *ta = aica_reg(AICA_TIMER_A);
+-    uint32_t count = (*ta & 0xFF) + (samples >> ((*ta >> 8) & 7));
+-    if (count > 0xFF) {
+-        g_timer_a_fires++;
+-        *aica_reg(AICA_SCIPD) |= 1u << AICA_INT_TIMER_A;
+-        arm7_set_fiq(&g_arm7, (*aica_reg(AICA_SCIPD) & *aica_reg(AICA_SCIEB)) != 0);
+-        count &= 0xFF;
++    uint32_t step = samples >> ((*ta >> 8) & 7);
++    uint32_t low = *ta & 0xFF;
++    if (step) {
++        uint32_t n = 0;
++        uint32_t to_first = 256u - low;
++        if (step >= to_first) {
++            step -= to_first;
++            n = 1;
++            /* The ARM7 FIQ handler re-arms Timer A (TIMA = reload) after every
++             * overflow. While the SH-4 is blocked (vsync swap, slow render) no
++             * one polls, so the fiq only runs after the block; on hardware those
++             * handlers ran during it, so count the remaining ticks at the
++             * reload period (256 - reload samples) rather than the 256-sample
++             * free-running wrap. Keep every overflow in a pending counter and
++             * re-raise SCIPD as the driver acknowledges each one through SCIRE
++             * (a single SCIPD bit cannot hold more than one interrupt). */
++            if (g_timer_a_reload > 0 && g_timer_a_reload < 256) {
++                uint32_t period = 256u - g_timer_a_reload;
++                n += step / period;
++                low = g_timer_a_reload + (step % period);
++                if (low >= 256) { low -= 256; n++; }
++            } else {
++                n += step / 256u;
++                low = step & 0xFF;
++            }
++        } else {
++            low += step;
++        }
++        if (n) {
++            g_timer_a_fires += n;
++            if (g_timer_a_pending + n > 64)
++                g_timer_a_pending = 64;
++            else
++                g_timer_a_pending += n;
++            *aica_reg(AICA_SCIPD) |= 1u << AICA_INT_TIMER_A;
++            arm7_set_fiq(&g_arm7, (*aica_reg(AICA_SCIPD) & *aica_reg(AICA_SCIEB)) != 0);
++        }
++        *ta = (*ta & ~0xFFu) | (low & 0xFF);
+     }
+-    *ta = (*ta & ~0xFFu) | count;
+ }
+ 
+ /* FIQ tracks pending-and-enabled continuously: the driver clears SCIPD through
+@@ -1689,6 +1722,7 @@
+     }
+     uint32_t prev = g_aica_regs[off / 4];
+     g_aica_regs[off / 4] = val;
++    if (off == AICA_TIMER_A) g_timer_a_reload = val & 0xFF;
+     if (off < 0x2000 && g_aica_lut_ready)
+         aica_ch_reg_write((int)(off >> 7), (int)((off & 0x7F) >> 2));
+ 
+@@ -1733,6 +1767,10 @@
+                    ++acks == 8 ? " - servicing normally, quietening" : "");
+         }
+         *aica_reg(AICA_SCIPD) &= ~val;      /* SCIPD clears through SCIRE */
++        if ((val & (1u << AICA_INT_TIMER_A)) && g_timer_a_pending > 0) {
++            g_timer_a_pending--;            /* deliver the next collapsed overflow */
++            *aica_reg(AICA_SCIPD) |= 1u << AICA_INT_TIMER_A;
++        }
+         aica_refresh_fiq();
+     } else if (off == AICA_INTCLEAR) {
+         aica_refresh_fiq();

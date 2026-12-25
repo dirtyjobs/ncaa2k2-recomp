@@ -1,0 +1,34 @@
+--- a/src/hal/pvr2_render.c
++++ b/src/hal/pvr2_render.c
+@@ -621,6 +621,31 @@
+         GLint mag = (filter == 0) ? GL_NEAREST : GL_LINEAR;
+         GLint min = (filter == 0) ? GL_NEAREST
+                     : (mipmapped ? GL_LINEAR_MIPMAP_NEAREST : GL_LINEAR);
++        /* 0068: optional anisotropic filtering, mirroring Flycast's
++         * config::AnisotropicFiltering (gldraw.cpp SetGPState): when > 1 it
++         * sets GL_TEXTURE_MAX_ANISOTROPY and switches the mipmapped min filter
++         * to trilinear. Default (unset / 1) keeps the Dreamcast's isotropic
++         * GL_LINEAR_MIPMAP_NEAREST, which streaks a decal whose quad is ~6x
++         * magnified one way and minified the other (the end-zone paint strip).
++         * Flycast's own default is 1 too; users who enable AF there get the
++         * same sharpening this switch gives here. */
++        static float aniso = -1.0f;
++        if (aniso < 0.0f) {
++            GLfloat maxa = 1.0f;
++            glGetFloatv(0x84FF /* GL_MAX_TEXTURE_MAX_ANISOTROPY_EXT */, &maxa);
++            aniso = maxa > 1.0f ? maxa : 1.0f;   /* default: AF on (crisp lines) */
++            const char *ae = getenv("DCRECOMP_ANISO");
++            if (ae && *ae) {
++                float v = (float)atof(ae);
++                aniso = v > 1.0f ? (v > maxa ? maxa : v) : 1.0f;  /* 0/1 = off */
++            }
++        }
++        if (aniso > 1.0f && filter != 0) {
++            glTexParameterf(GL_TEXTURE_2D, 0x84FE /* GL_TEXTURE_MAX_ANISOTROPY_EXT */, aniso);
++            if (mipmapped) min = GL_LINEAR_MIPMAP_LINEAR;
++        } else if (aniso <= 1.0f) {
++            glTexParameterf(GL_TEXTURE_2D, 0x84FE, 1.0f);
++        }
+         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, min);
+         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, mag);
+         static const float lod_bias[16] = {

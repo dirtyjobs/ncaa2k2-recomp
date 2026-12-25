@@ -1,0 +1,39 @@
+--- a/src/platform/platform_sdl2.c
++++ b/src/platform/platform_sdl2.c
+@@ -149,7 +149,12 @@
+         return -1;
+     }
+ 
+-    SDL_GL_SetSwapInterval(1); /* VSync */
++    { const char *vs = getenv("DCRECOMP_VSYNC");   /* default 0: no vsync. The
++         * 16 ms SDL_GL_SwapWindow block inside guest context halved the movie
++         * speed in live runs; the runtime paces the game on its own vblank
++         * timer, so the swap does not need to wait. DCRECOMP_VSYNC=1 restores
++         * it. */
++      SDL_GL_SetSwapInterval((vs && atoi(vs) != 0) ? 1 : 0); }
+ 
+     /* AICA output: 44.1 kHz stereo signed 16-bit, fed by SDL_QueueAudio. */
+     {
+@@ -245,12 +250,18 @@
+                 ctrl->rtrig = (uint8_t)(v < 0 ? 0 : v * 255 / 32767);
+                 break;
+             case SDL_CONTROLLER_AXIS_LEFTX:
+-                pad_set_button(ctrl, CONT_DPAD_LEFT, v < -16000);
+-                pad_set_button(ctrl, CONT_DPAD_RIGHT, v > 16000);
++                /* Analog axes only: the game reads the stick for movement/aim
++                 * (kickoff direction) and the D-pad for its own actions (player
++                 * switch); synthesising D-pad bits from the stick made both
++                 * fire at once. */
++                { int jx = v * 127 / 32767;
++                  if (jx < -128) jx = -128; if (jx > 127) jx = 127;
++                  ctrl->joyx = (int8_t)jx; }
+                 break;
+             case SDL_CONTROLLER_AXIS_LEFTY:
+-                pad_set_button(ctrl, CONT_DPAD_UP, v < -16000);
+-                pad_set_button(ctrl, CONT_DPAD_DOWN, v > 16000);
++                { int jy = v * 127 / 32767;
++                  if (jy < -128) jy = -128; if (jy > 127) jy = 127;
++                  ctrl->joyy = (int8_t)jy; }
+                 break;
+             default: break;
+             }

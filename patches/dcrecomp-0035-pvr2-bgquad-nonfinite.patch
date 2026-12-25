@@ -1,0 +1,127 @@
+--- a/src/hal/pvr2_render.c
++++ b/src/hal/pvr2_render.c
+@@ -1239,12 +1239,55 @@
+         q[0].x *= scale_x; q[1].x *= scale_x; q[2].x *= scale_x;
+         q[3] = q[2]; q[3].x = q[1].x; q[3].u = q[1].u;
+     }
+-    PVR2RenderVertex tri[6] = { q[0], q[1], q[2], q[0], q[2], q[3] };
++    /* q0..q3 = TL, TR, BL, BR. The second triangle must be (q1,q3,q2); the
++     * old (q0,q2,q3) pairing leaves the area between the two screen diagonals
++     * uncovered (a wedge of clear colour showing through the background). */
++    PVR2RenderVertex tri[6] = { q[0], q[1], q[2], q[1], q[3], q[2] };
+     glBufferData(GL_ARRAY_BUFFER, sizeof(tri), tri, GL_STREAM_DRAW);
+     set_material_state(&m, -1, PVR2_LIST_OPAQUE, -1.0f);
+     glDrawArrays(GL_TRIANGLES, 0, 6);
+ }
+ 
++/* Hardware clips vertices that are not finite; handing NaN or Inf to OpenGL
++ * gives undefined rasterization. The game parks hidden scene geometry at
++ * +/-inf while the play-call screen or a 2D menu replaces the 3D view, so
++ * drop any triangle with a non-finite coordinate before uploading. */
++static PVR2RenderVertex *g_tri_buf;
++static int g_tri_cap;
++
++/* dcrecomp builds with -ffast-math, so isfinite()/isnan() optimize away;
++ * test the exponent field of each float instead (all-ones = Inf or NaN). */
++static int vert_is_finite(const PVR2RenderVertex *v) {
++    uint32_t bx, by, bz;
++    memcpy(&bx, &v->x, 4);
++    memcpy(&by, &v->y, 4);
++    memcpy(&bz, &v->z, 4);
++    return ((bx & 0x7F800000u) != 0x7F800000u) &&
++           ((by & 0x7F800000u) != 0x7F800000u) &&
++           ((bz & 0x7F800000u) != 0x7F800000u);
++}
++
++static int filter_finite_tris(const PVR2TriList *list) {
++    int ntris = list->count / 3;
++    if (g_tri_cap < list->count) {
++        int nc = list->count < 4096 ? 4096 : list->count;
++        PVR2RenderVertex *nb = (PVR2RenderVertex *)realloc(
++            g_tri_buf, (size_t)nc * sizeof(*nb));
++        if (!nb) return 0;
++        g_tri_buf = nb;
++        g_tri_cap = nc;
++    }
++    int n = 0;
++    for (int t = 0; t < ntris; t++) {
++        const PVR2RenderVertex *v = &list->vertices[t * 3];
++        if (!vert_is_finite(&v[0]) || !vert_is_finite(&v[1]) || !vert_is_finite(&v[2]))
++            continue;
++        memcpy(&g_tri_buf[n], v, 3 * sizeof(*v));
++        n += 3;
++    }
++    return n;
++}
++
+ void pvr2_render_frame(void) {
+     g_frame_stamp++;
+     if (!g_frame_stamp) {
+@@ -1328,22 +1371,25 @@
+             const PVR2TriList *list = pvr2_ta_get_list(list_type);
+             if (!list || list->count == 0) continue;
+ 
++            int total = filter_finite_tris(list);
++            if (total < 3) continue;
++            const PVR2RenderVertex *verts = g_tri_buf;
++
+             glBufferData(GL_ARRAY_BUFFER,
+-                         (GLsizeiptr)(list->count * sizeof(PVR2RenderVertex)),
+-                         list->vertices, GL_STREAM_DRAW);
++                         (GLsizeiptr)(total * sizeof(PVR2RenderVertex)),
++                         verts, GL_STREAM_DRAW);
+ 
+             glEnable(GL_BLEND);
+             float alphatest = (list_type == PVR2_LIST_PUNCHTHRU) ? pt_ref : -1.0f;
+             if (alphatest == 0.0f) alphatest = -1.0f;
+ 
+-            int total = list->count;
+             int start = 0;
+             while (start + 3 <= total) {
+-                int mat_idx = list->vertices[start].mat;
++                int mat_idx = verts[start].mat;
+                 int end = start + 3;
+-                while (end + 3 <= total && list->vertices[end].mat == mat_idx &&
+-                       list->vertices[end + 1].mat == mat_idx &&
+-                       list->vertices[end + 2].mat == mat_idx)
++                while (end + 3 <= total && verts[end].mat == mat_idx &&
++                       verts[end + 1].mat == mat_idx &&
++                       verts[end + 2].mat == mat_idx)
+                     end += 3;
+                 const PVR2Material *m = pvr2_ta_get_material(mat_idx);
+                 set_material_state(m, mat_idx, list_type, alphatest);
+@@ -1360,24 +1406,27 @@
+         int list_type = PVR2_LIST_TRANS;
+         const PVR2TriList *list = pvr2_ta_get_list(list_type);
+         if (list && list->count > 0) {
++            int total = filter_finite_tris(list);
++            if (total >= 3) {
++            const PVR2RenderVertex *verts = g_tri_buf;
+             glBufferData(GL_ARRAY_BUFFER,
+-                         (GLsizeiptr)(list->count * sizeof(PVR2RenderVertex)),
+-                         list->vertices, GL_STREAM_DRAW);
++                         (GLsizeiptr)(total * sizeof(PVR2RenderVertex)),
++                         verts, GL_STREAM_DRAW);
+             glEnable(GL_BLEND);
+-            int total = list->count;
+             int start = 0;
+             while (start + 3 <= total) {
+-                int mat_idx = list->vertices[start].mat;
++                int mat_idx = verts[start].mat;
+                 int end = start + 3;
+-                while (end + 3 <= total && list->vertices[end].mat == mat_idx &&
+-                       list->vertices[end + 1].mat == mat_idx &&
+-                       list->vertices[end + 2].mat == mat_idx)
++                while (end + 3 <= total && verts[end].mat == mat_idx &&
++                       verts[end + 1].mat == mat_idx &&
++                       verts[end + 2].mat == mat_idx)
+                     end += 3;
+                 const PVR2Material *m = pvr2_ta_get_material(mat_idx);
+                 set_material_state(m, mat_idx, list_type, -1.0f);
+                 glDrawArrays(GL_TRIANGLES, start, end - start);
+                 start = end;
+             }
++            }
+         }
+     }
+ 

@@ -1,0 +1,566 @@
+--- a/include/hal/pvr2.h
++++ b/include/hal/pvr2.h
+@@ -81,6 +81,18 @@
+ const PVR2Material *pvr2_ta_get_material(int index);
+ int pvr2_ta_get_material_count(void);
+ 
++/* Modifier-volume geometry (lists PVR2_LIST_OPAQUE_MOD / PVR2_LIST_TRANS_MOD).
++ * `triangles` is the number of triangles in the flat vertex array (3 verts
++ * each); each parameter covers `count` consecutive triangles from `first`. */
++typedef struct { float x, y, z; } PVR2ModVolVertex;
++typedef struct {
++    int first, count;
++    uint32_t isp;
++    int vol_last, cull, depthmode;
++} PVR2ModVolParam;
++const PVR2ModVolVertex *pvr2_ta_get_modvols(int list, int *triangles);
++const PVR2ModVolParam *pvr2_ta_get_modvol_params(int list, int *count);
++
+ /* ========== OpenGL Renderer API ========== */
+ 
+ /* Initialize OpenGL renderer (call after GL context created) */
+--- a/src/hal/pvr2_ta.c
++++ b/src/hal/pvr2_ta.c
+@@ -55,6 +55,18 @@
+      * of a list; subsequent polygons keep the current list until End Of List. */
+     int open_list;
+     int list_open;
++
++    /* Modifier-volume lists (opaque mod = 0, translucent mod = 1). Each
++     * triangle arrives as two 32-byte packets (TA_ModVolA + TA_ModVolB). */
++    int mv_expect_b;
++    float mv_x0, mv_y0, mv_z0, mv_x1, mv_y1, mv_z1, mv_x2;
++    struct {
++        PVR2ModVolVertex *v;
++        int count, cap;
++        PVR2ModVolParam *p;
++        int pcount, pcap;
++    } mv[2];
++    int mv_params[2];       /* open parameter index per mod list, -1 none */
+ } g_ta;
+ 
+ /* ---- Material table ----------------------------------------------------
+@@ -227,6 +239,88 @@
+ }
+ 
+ 
++/* ========== Modifier volumes ========== */
++
++static void modvol_ensure_verts(int li, int need) {
++    if (g_ta.mv[li].count + need <= g_ta.mv[li].cap) return;
++    int nc = g_ta.mv[li].cap ? g_ta.mv[li].cap * 2 : 16384;
++    while (nc < g_ta.mv[li].count + need) nc *= 2;
++    g_ta.mv[li].v = (PVR2ModVolVertex *)realloc(g_ta.mv[li].v,
++                                                (size_t)nc * sizeof(PVR2ModVolVertex));
++    g_ta.mv[li].cap = nc;
++}
++
++static void modvol_close_param(int li) {
++    int pi = g_ta.mv_params[li];
++    if (pi >= 0 && pi < g_ta.mv[li].pcount) {
++        g_ta.mv[li].p[pi].count = g_ta.mv[li].count / 3 - g_ta.mv[li].p[pi].first;
++        g_ta.mv_params[li] = -1;
++    }
++}
++
++static void modvol_start(const uint32_t *data, int li) {
++    modvol_close_param(li);
++    if (g_ta.mv[li].pcount >= g_ta.mv[li].pcap) {
++        int nc = g_ta.mv[li].pcap ? g_ta.mv[li].pcap * 2 : 256;
++        g_ta.mv[li].p = (PVR2ModVolParam *)realloc(g_ta.mv[li].p,
++                                                   (size_t)nc * sizeof(PVR2ModVolParam));
++        g_ta.mv[li].pcap = nc;
++    }
++    PVR2ModVolParam *p = &g_ta.mv[li].p[g_ta.mv[li].pcount];
++    p->first = g_ta.mv[li].count / 3;
++    p->count = 0;
++    p->isp = data[1];
++    p->vol_last = (int)((data[0] >> 6) & 1);   /* PCW.Volume = ISP_Modvol.VolumeLast */
++    p->cull = (int)((data[1] >> 27) & 3);
++    p->depthmode = (int)((data[1] >> 29) & 7);
++    g_ta.mv_params[li] = g_ta.mv[li].pcount++;
++    g_ta.mv_expect_b = 0;
++}
++
++static void modvol_vert_a(const uint32_t *data) {
++    union { uint32_t u; float f; } c;
++    c.u = data[1]; g_ta.mv_x0 = c.f;
++    c.u = data[2]; g_ta.mv_y0 = c.f;
++    c.u = data[3]; g_ta.mv_z0 = c.f;
++    c.u = data[4]; g_ta.mv_x1 = c.f;
++    c.u = data[5]; g_ta.mv_y1 = c.f;
++    c.u = data[6]; g_ta.mv_z1 = c.f;
++    c.u = data[7]; g_ta.mv_x2 = c.f;
++    g_ta.mv_expect_b = 1;
++}
++
++static void modvol_vert_b(const uint32_t *data) {
++    union { uint32_t u; float f; } c;
++    c.u = data[0]; float y2 = c.f;
++    c.u = data[1]; float z2 = c.f;
++    g_ta.mv_expect_b = 0;
++    int li = (g_ta.open_list == PVR2_LIST_OPAQUE_MOD) ? 0 :
++             (g_ta.open_list == PVR2_LIST_TRANS_MOD) ? 1 : -1;
++    if (li < 0 || g_ta.mv_params[li] < 0) return;
++    modvol_ensure_verts(li, 3);
++    PVR2ModVolVertex *v = &g_ta.mv[li].v[g_ta.mv[li].count];
++    v[0] = (PVR2ModVolVertex){ g_ta.mv_x0, g_ta.mv_y0, g_ta.mv_z0 };
++    v[1] = (PVR2ModVolVertex){ g_ta.mv_x1, g_ta.mv_y1, g_ta.mv_z1 };
++    v[2] = (PVR2ModVolVertex){ g_ta.mv_x2, y2, z2 };
++    g_ta.mv[li].count += 3;
++}
++
++const PVR2ModVolVertex *pvr2_ta_get_modvols(int list, int *triangles) {
++    int li = (list == PVR2_LIST_OPAQUE_MOD) ? 0 :
++             (list == PVR2_LIST_TRANS_MOD) ? 1 : -1;
++    if (li < 0) return NULL;
++    if (triangles) *triangles = g_ta.mv[li].count / 3;
++    return g_ta.mv[li].v;
++}
++
++const PVR2ModVolParam *pvr2_ta_get_modvol_params(int list, int *count) {
++    int li = (list == PVR2_LIST_OPAQUE_MOD) ? 0 :
++             (list == PVR2_LIST_TRANS_MOD) ? 1 : -1;
++    if (li < 0) return NULL;
++    if (count) *count = g_ta.mv[li].pcount;
++    return g_ta.mv[li].p;
++}
++
+ /* ========== Parameter Processing ========== */
+ 
+ static void ta_process_polygon(const uint32_t *data, int size) {
+@@ -498,6 +592,7 @@
+ /* ========== Packet Entry Point ========== */
+ 
+ static void ta_process_packet(const uint32_t *data) {
++    if (g_ta.mv_expect_b) { modvol_vert_b(data); return; }
+     int para_type = (data[0] >> 29) & 7;
+     type_counts[para_type]++;
+ 
+@@ -508,6 +603,9 @@
+          * translucent and translucent modifier are consecutive; punch-through
+          * sits on its own bit. */
+         static const int eol_bit[8] = { 7, 8, 9, 10, 21, 21, 21, 21 };
++        if (g_ta.open_list == PVR2_LIST_OPAQUE_MOD) modvol_close_param(0);
++        else if (g_ta.open_list == PVR2_LIST_TRANS_MOD) modvol_close_param(1);
++        g_ta.mv_expect_b = 0;
+         dc_hw_raise_ta_eol(eol_bit[g_ta.open_list & 7]);
+         g_ta.strip_count = 0;
+         g_ta.list_open = 0;
+@@ -525,6 +623,11 @@
+             g_ta.list_open = 1;
+         }
+         list_type_hist[g_ta.open_list]++;
++        if (g_ta.open_list == PVR2_LIST_OPAQUE_MOD ||
++            g_ta.open_list == PVR2_LIST_TRANS_MOD) {
++            modvol_start(data, g_ta.open_list == PVR2_LIST_OPAQUE_MOD ? 0 : 1);
++            break;
++        }
+         int poly_size = ta_poly_size(data[0]);
+         if (poly_size == 64) {
+             memcpy(g_ta.pending, data, 32);
+@@ -536,6 +639,11 @@
+     }
+ 
+     case TA_PARAM_VERTEX:
++        if (g_ta.list_open && (g_ta.open_list == PVR2_LIST_OPAQUE_MOD ||
++                               g_ta.open_list == PVR2_LIST_TRANS_MOD)) {
++            modvol_vert_a(data);
++            break;
++        }
+         if (g_ta.vert_size == 64) {
+             memcpy(g_ta.pending, data, 32);
+             g_ta.awaiting_second = 2;
+@@ -565,6 +673,12 @@
+         g_ta.lists[i].count = 0;
+     }
+ 
++    for (int i = 0; i < 2; i++) {
++        g_ta.mv[i].v = NULL; g_ta.mv[i].count = 0; g_ta.mv[i].cap = 0;
++        g_ta.mv[i].p = NULL; g_ta.mv[i].pcount = 0; g_ta.mv[i].pcap = 0;
++        g_ta.mv_params[i] = -1;
++    }
++    g_ta.mv_expect_b = 0;
+     g_ta.current_list = -1;
+     g_ta.log_countdown = 60;  /* Log stats for first 60 frames */
+     printf("[PVR2] TA initialized\n");
+@@ -575,6 +689,10 @@
+         free(g_ta.lists[i].vertices);
+         g_ta.lists[i].vertices = NULL;
+     }
++    for (int i = 0; i < 2; i++) {
++        free(g_ta.mv[i].v); g_ta.mv[i].v = NULL;
++        free(g_ta.mv[i].p); g_ta.mv[i].p = NULL;
++    }
+ }
+ 
+ static int ta_write_log = 0;
+@@ -646,6 +764,12 @@
+     for (int i = 0; i < PVR2_NUM_LISTS; i++) {
+         g_ta.lists[i].count = 0;
+     }
++    for (int i = 0; i < 2; i++) {
++        g_ta.mv[i].count = 0;
++        g_ta.mv[i].pcount = 0;
++        g_ta.mv_params[i] = -1;
++    }
++    g_ta.mv_expect_b = 0;
+     memset(g_mat_hash, 0, sizeof(g_mat_hash));
+     g_mat_count = 0;
+     g_ta.current_material = 0;
+--- a/src/platform/platform_sdl2.c
++++ b/src/platform/platform_sdl2.c
+@@ -125,6 +125,7 @@
+     SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 3);
+     SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_CORE);
+     SDL_GL_SetAttribute(SDL_GL_DOUBLEBUFFER, 1);
++    SDL_GL_SetAttribute(SDL_GL_STENCIL_SIZE, 8);   /* modifier-volume shadows use stencil */
+ 
+     g_window = SDL_CreateWindow(title,
+         SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
+--- a/src/hal/pvr2_render.c
++++ b/src/hal/pvr2_render.c
+@@ -36,6 +36,12 @@
+ static GLint  g_u_fogcolram;
+ static GLint  g_u_fogcolvert;
+ static GLint  g_u_fogtable;
++static GLuint g_mv_shader;
++static GLuint g_mv_vao, g_mv_vbo;
++static GLint  g_u_mv_screen_size;
++static GLuint g_bo_shader;
++static GLuint g_bo_vao, g_bo_vbo;
++static GLint  g_u_bo_alpha;
+ static GLuint g_white_tex;
+ static GLuint g_fog_tex;
+ static uint64_t g_fog_sig;
+@@ -115,6 +121,34 @@
+     "    FragColor = c;\n"
+     "}\n";
+ 
++/* Modifier-volume fill shader: screen-space position -> same depth mapping. */
++static const char *mv_vert_shader_src =
++    "#version 330 core\n"
++    "layout(location = 0) in vec3 aPos;\n"
++    "uniform vec2 uScreenSize;\n"
++    "void main() {\n"
++    "    float x = (aPos.x / uScreenSize.x) * 2.0 - 1.0;\n"
++    "    float y = 1.0 - (aPos.y / uScreenSize.y) * 2.0;\n"
++    "    float w = 100000.0 * max(aPos.z, 0.0);\n"
++    "    float z = clamp(log2(1.0 + w) / 34.0, 0.0, 1.0);\n"
++    "    gl_Position = vec4(x, y, z, 1.0);\n"
++    "}\n";
++static const char *mv_frag_shader_src =
++    "#version 330 core\n"
++    "out vec4 FragColor;\n"
++    "void main() { FragColor = vec4(0.0, 0.0, 0.0, 1.0); }\n";
++
++/* Shadow black-out quad (fullscreen NDC). */
++static const char *bo_vert_shader_src =
++    "#version 330 core\n"
++    "layout(location = 0) in vec2 pos;\n"
++    "void main() { gl_Position = vec4(pos, 0.0, 1.0); }\n";
++static const char *bo_frag_shader_src =
++    "#version 330 core\n"
++    "out vec4 FragColor;\n"
++    "uniform float uAlpha;\n"
++    "void main() { FragColor = vec4(0.0, 0.0, 0.0, uAlpha); }\n";
++
+ static GLuint compile_shader(GLenum type, const char *source) {
+     GLuint shader = glCreateShader(type);
+     glShaderSource(shader, 1, &source, NULL);
+@@ -625,6 +659,43 @@
+     g_u_fogcolvert = glGetUniformLocation(g_shader, "uFogColVert");
+     g_u_fogtable = glGetUniformLocation(g_shader, "uFogTable");
+ 
++    /* Modifier-volume and shadow black-out programs */
++    {
++        GLuint mvs = compile_shader(GL_VERTEX_SHADER, mv_vert_shader_src);
++        GLuint mfs = compile_shader(GL_FRAGMENT_SHADER, mv_frag_shader_src);
++        g_mv_shader = glCreateProgram();
++        glAttachShader(g_mv_shader, mvs); glAttachShader(g_mv_shader, mfs);
++        glLinkProgram(g_mv_shader);
++        glDeleteShader(mvs); glDeleteShader(mfs);
++        g_u_mv_screen_size = glGetUniformLocation(g_mv_shader, "uScreenSize");
++
++        GLuint bvs = compile_shader(GL_VERTEX_SHADER, bo_vert_shader_src);
++        GLuint bfs = compile_shader(GL_FRAGMENT_SHADER, bo_frag_shader_src);
++        g_bo_shader = glCreateProgram();
++        glAttachShader(g_bo_shader, bvs); glAttachShader(g_bo_shader, bfs);
++        glLinkProgram(g_bo_shader);
++        glDeleteShader(bvs); glDeleteShader(bfs);
++        g_u_bo_alpha = glGetUniformLocation(g_bo_shader, "uAlpha");
++    }
++    glGenVertexArrays(1, &g_mv_vao);
++    glGenBuffers(1, &g_mv_vbo);
++    glBindVertexArray(g_mv_vao);
++    glBindBuffer(GL_ARRAY_BUFFER, g_mv_vbo);
++    glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 3 * sizeof(float), (void *)0);
++    glEnableVertexAttribArray(0);
++    glBindVertexArray(0);
++
++    glGenVertexArrays(1, &g_bo_vao);
++    glGenBuffers(1, &g_bo_vbo);
++    {
++        static const float quad[] = { -1,-1, 1,-1, -1, 1,  1,-1, 1, 1, -1, 1 };
++        glBindVertexArray(g_bo_vao);
++        glBindBuffer(GL_ARRAY_BUFFER, g_bo_vbo);
++        glBufferData(GL_ARRAY_BUFFER, sizeof quad, quad, GL_STATIC_DRAW);
++        glEnableVertexAttribArray(0);
++        glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 2 * sizeof(float), (void *)0);
++        glBindVertexArray(0);
++    }
+     /* Create VAO/VBO */
+     glGenVertexArrays(1, &g_vao);
+     glGenBuffers(1, &g_vbo);
+@@ -687,6 +758,7 @@
+     glEnable(GL_BLEND);
+     glEnable(GL_DEPTH_TEST);
+     glClearDepth(0.0);
++    glClearStencil(0);
+     glDepthFunc(GL_GEQUAL);
+ 
+     printf("[PVR2] Renderer initialized (%dx%d)\n", width, height);
+@@ -863,6 +935,7 @@
+ static GLint g_last_tex = -1, g_last_textured = -1, g_last_shade = -1;
+ static GLint g_last_usealpha = -1, g_last_ignoretexa = -1, g_last_offset = -1;
+ static GLint g_last_fogctrl = -1;
++static GLint g_last_shadow = -1;
+ static GLint g_last_cull = -1, g_last_zfunc = -1, g_last_zwrite = -1;
+ static GLfloat g_last_alphatest = -2.0f;
+ 
+@@ -887,6 +960,11 @@
+     int textured = (m && m->textured) ? 1 : 0;
+     /* ISP state: culling, depth comparison, depth write. */
+     uint32_t isp = m ? m->isp : 0x90000000u;
++    GLint shadow = (m && ((m->pcw >> 7) & 1)) ? 0x80 : 0;
++    if (shadow != g_last_shadow) {
++        glStencilFunc(GL_ALWAYS, shadow, 0xFF);
++        g_last_shadow = shadow;
++    }
+     GLint cull = (GLint)k_cull[(isp >> 27) & 3];
+     GLint zf = k_zfunc[(isp >> 29) & 7];
+     GLint zwrite = ((isp >> 26) & 1) ? 0 : 1;
+@@ -961,13 +1039,110 @@
+     (void)list;
+ }
+ 
++/* ---- Modifier-volume shadows (stencil, matches Flycast DrawModVols) ---- */
++
++static void draw_modvols(void) {
++    int tris = 0, np = 0;
++    const PVR2ModVolVertex *mv = pvr2_ta_get_modvols(PVR2_LIST_OPAQUE_MOD, &tris);
++    const PVR2ModVolParam *ps = pvr2_ta_get_modvol_params(PVR2_LIST_OPAQUE_MOD, &np);
++    if (!mv || tris <= 0 || !ps || np <= 0) return;
++    { static int logged = 0;
++      if (!logged) { logged = 1;
++          printf("[PVR2] modvols: %d tris, %d params, shad_scale %08X\n",
++                 tris, np, dc_hw_pvr_reg(0x005F8074)); } }
++
++    glUseProgram(g_mv_shader);
++    glUniform2f(g_u_mv_screen_size, (float)g_width, (float)g_height);
++    glBindVertexArray(g_mv_vao);
++    glBindBuffer(GL_ARRAY_BUFFER, g_mv_vbo);
++    glBufferData(GL_ARRAY_BUFFER,
++                 (GLsizeiptr)((size_t)tris * 3 * sizeof(PVR2ModVolVertex)),
++                 mv, GL_STREAM_DRAW);
++
++    glDisable(GL_BLEND);
++    glEnable(GL_DEPTH_TEST);
++    glDepthMask(GL_FALSE);
++    glDepthFunc(GL_GREATER);
++    glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
++
++    int mod_base = -1;
++    int last_cull = -1;
++    for (int i = 0; i < np; i++) {
++        const PVR2ModVolParam *p = &ps[i];
++        if (p->count <= 0) continue;
++        if (mod_base < 0) mod_base = p->first;
++        GLint cull = (GLint)k_cull[p->cull & 3];
++        if (cull != last_cull) {
++            if (cull == GL_NONE) glDisable(GL_CULL_FACE);
++            else { glEnable(GL_CULL_FACE); glCullFace(cull); }
++            last_cull = cull;
++        }
++        int mv_mode = p->depthmode;
++        if (!p->vol_last && mv_mode > 0) {
++            /* OR'ing: open volume or quad */
++            glEnable(GL_DEPTH_TEST);
++            glStencilMask(2);
++            glStencilFunc(GL_ALWAYS, 2, 2);
++            glStencilOp(GL_KEEP, GL_KEEP, GL_REPLACE);
++        } else {
++            /* XOR'ing: closed volume */
++            glEnable(GL_DEPTH_TEST);
++            glStencilMask(2);
++            glStencilFunc(GL_ALWAYS, 0, 2);
++            glStencilOp(GL_KEEP, GL_KEEP, GL_INVERT);
++        }
++        glDrawArrays(GL_TRIANGLES, p->first * 3, p->count * 3);
++        if (mv_mode == 1 || mv_mode == 2) {
++            glDisable(GL_DEPTH_TEST);
++            glStencilMask(3);
++            if (mv_mode == 1) {
++                glStencilFunc(GL_LEQUAL, 1, 3);
++                glStencilOp(GL_ZERO, GL_ZERO, GL_REPLACE);
++            } else {
++                glStencilFunc(GL_EQUAL, 1, 3);
++                glStencilOp(GL_ZERO, GL_ZERO, GL_KEEP);
++            }
++            glDrawArrays(GL_TRIANGLES, mod_base * 3,
++                         (p->first + p->count - mod_base) * 3);
++            mod_base = -1;
++        }
++    }
++    glDisable(GL_CULL_FACE);
++    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
++    glBindVertexArray(0);
++
++    /* Darken pixels that carry the shadow flag (bit7) and are inside a volume (bit0). */
++    glEnable(GL_BLEND);
++    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
++    glEnable(GL_STENCIL_TEST);
++    glStencilFunc(GL_EQUAL, 0x81, 0x81);
++    glStencilMask(0x03);
++    glStencilOp(GL_ZERO, GL_ZERO, GL_ZERO);
++    glDisable(GL_DEPTH_TEST);
++    float scale = (float)(dc_hw_pvr_reg(0x005F8074) & 0xFF) / 256.0f;
++    glUseProgram(g_bo_shader);
++    glUniform1f(g_u_bo_alpha, 1.0f - scale);
++    glBindVertexArray(g_bo_vao);
++    glDrawArrays(GL_TRIANGLES, 0, 6);
++    glBindVertexArray(0);
++
++    /* Restore state for translucent draws; invalidate pipeline caches. */
++    glEnable(GL_DEPTH_TEST);
++    glDepthMask(GL_TRUE);
++    glUseProgram(g_shader);
++    g_last_cull = -1; g_last_zfunc = -1; g_last_zwrite = -1;
++    g_last_srcblend = -1; g_last_dstblend = -1;
++    g_last_tex = -1; g_last_shadow = -1;
++}
++
+ void pvr2_render_frame(void) {
+     g_frame_stamp++;
+     if (!g_frame_stamp) {
+         g_frame_stamp = 1;
+         memset(g_mat_stamp, 0, sizeof(g_mat_stamp));
+     }
+-    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
++    glStencilMask(0xFF);
++    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
+ 
+     glUseProgram(g_shader);
+     glUniform2f(g_uniform_screen_size, (float)g_width, (float)g_height);
+@@ -986,6 +1161,7 @@
+     g_last_tex = -1; g_last_textured = -1; g_last_shade = -1;
+     g_last_usealpha = -1; g_last_ignoretexa = -1; g_last_offset = -1;
+     g_last_fogctrl = -1;
++    g_last_shadow = -1;
+     g_last_cull = -1; g_last_zfunc = -1; g_last_zwrite = -1;
+     g_last_srcblend = -1; g_last_dstblend = -1;
+     g_last_alphatest = -2.0f;
+@@ -1026,42 +1202,69 @@
+ 
+     float pt_ref = (float)(dc_hw_pvr_reg(0x005F811C) & 0xFF) / 255.0f;
+ 
+-    /* Draw lists in order: opaque → punch-through → translucent */
+-    int draw_order[] = {
+-        PVR2_LIST_OPAQUE,
+-        PVR2_LIST_PUNCHTHRU,
+-        PVR2_LIST_TRANS
+-    };
++    /* Geometry writes the shadow flag (stencil bit 7) from PCW.Shadow on each
++     * depth-passing pixel (Flycast DrawList stencil setup). */
++    glEnable(GL_STENCIL_TEST);
++    glStencilOp(GL_KEEP, GL_KEEP, GL_REPLACE);
+ 
+-    for (int i = 0; i < 3; i++) {
+-        int list_type = draw_order[i];
+-        const PVR2TriList *list = pvr2_ta_get_list(list_type);
+-        if (!list || list->count == 0) continue;
++    /* Opaque and punch-through lists first (they write the shadow flag). */
++    {
++        int draw_order[] = { PVR2_LIST_OPAQUE, PVR2_LIST_PUNCHTHRU };
++        for (int i = 0; i < 2; i++) {
++            int list_type = draw_order[i];
++            const PVR2TriList *list = pvr2_ta_get_list(list_type);
++            if (!list || list->count == 0) continue;
++
++            glBufferData(GL_ARRAY_BUFFER,
++                         (GLsizeiptr)(list->count * sizeof(PVR2RenderVertex)),
++                         list->vertices, GL_STREAM_DRAW);
++
++            glEnable(GL_BLEND);
++            float alphatest = (list_type == PVR2_LIST_PUNCHTHRU) ? pt_ref : -1.0f;
++            if (alphatest == 0.0f) alphatest = -1.0f;
++
++            int total = list->count;
++            int start = 0;
++            while (start + 3 <= total) {
++                int mat_idx = list->vertices[start].mat;
++                int end = start + 3;
++                while (end + 3 <= total && list->vertices[end].mat == mat_idx &&
++                       list->vertices[end + 1].mat == mat_idx &&
++                       list->vertices[end + 2].mat == mat_idx)
++                    end += 3;
++                const PVR2Material *m = pvr2_ta_get_material(mat_idx);
++                set_material_state(m, mat_idx, list_type, alphatest);
++                glDrawArrays(GL_TRIANGLES, start, end - start);
++                start = end;
++            }
++        }
++    }
++
++    /* Modifier-volume shadows, then translucent list. */
++    draw_modvols();
+ 
+-        /* Upload vertex data */
+-        glBufferData(GL_ARRAY_BUFFER,
+-                     (GLsizeiptr)(list->count * sizeof(PVR2RenderVertex)),
+-                     list->vertices, GL_STREAM_DRAW);
+-
+-        /* Blending for translucent list */
+-        glEnable(GL_BLEND);
+-
+-        float alphatest = (list_type == PVR2_LIST_PUNCHTHRU) ? pt_ref : -1.0f;
+-        if (alphatest == 0.0f) alphatest = -1.0f;
+-
+-        int total = list->count;
+-        int start = 0;
+-        while (start + 3 <= total) {
+-            int mat_idx = list->vertices[start].mat;
+-            int end = start + 3;
+-            while (end + 3 <= total && list->vertices[end].mat == mat_idx &&
+-                   list->vertices[end + 1].mat == mat_idx &&
+-                   list->vertices[end + 2].mat == mat_idx)
+-                end += 3;
+-            const PVR2Material *m = pvr2_ta_get_material(mat_idx);
+-            set_material_state(m, mat_idx, list_type, alphatest);
+-            glDrawArrays(GL_TRIANGLES, start, end - start);
+-            start = end;
++    {
++        int list_type = PVR2_LIST_TRANS;
++        const PVR2TriList *list = pvr2_ta_get_list(list_type);
++        if (list && list->count > 0) {
++            glBufferData(GL_ARRAY_BUFFER,
++                         (GLsizeiptr)(list->count * sizeof(PVR2RenderVertex)),
++                         list->vertices, GL_STREAM_DRAW);
++            glEnable(GL_BLEND);
++            int total = list->count;
++            int start = 0;
++            while (start + 3 <= total) {
++                int mat_idx = list->vertices[start].mat;
++                int end = start + 3;
++                while (end + 3 <= total && list->vertices[end].mat == mat_idx &&
++                       list->vertices[end + 1].mat == mat_idx &&
++                       list->vertices[end + 2].mat == mat_idx)
++                    end += 3;
++                const PVR2Material *m = pvr2_ta_get_material(mat_idx);
++                set_material_state(m, mat_idx, list_type, -1.0f);
++                glDrawArrays(GL_TRIANGLES, start, end - start);
++                start = end;
++            }
+         }
+     }
+ 

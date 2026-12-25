@@ -1,0 +1,65 @@
+--- a/src/hal/dc_hardware.c
++++ b/src/hal/dc_hardware.c
+@@ -947,6 +947,29 @@
+         hw->sb_istnrm |= (1u << bit);
+ }
+ 
++/* End-of-transferring-list bits raised by the TA during a CH2-DMA. On real
++ * hardware the TA is a separate unit and its interrupt arrives after the
++ * store that started the transfer, so the game's IRQ dispatcher sees it as
++ * new work on the next dispatch rather than inside the one that started the
++ * DMA (where its loop would clear a masked-off bit before the VBlank
++ * handler can look at it). DCRECOMP_TA_ASYNC=1 keeps these bits pending
++ * until the current interrupt handler has returned. */
++static uint32_t g_ta_eol_deferred = 0;
++static int g_ta_async = -1;
++void dc_hw_raise_ta_eol(int bit) {
++    if (g_ta_async < 0) g_ta_async = getenv("DCRECOMP_TA_ASYNC") ? 1 : 0;
++    if (!g_ta_async) { dc_hw_raise_istnrm(bit); return; }
++    g_ta_eol_deferred |= (1u << bit);
++}
++void dc_hw_flush_ta_eol(void) {
++    DCHardware *hw;
++    if (!g_ta_eol_deferred) return;
++    hw = sh4_get_hardware();
++    if (!hw) return;
++    hw->sb_istnrm |= g_ta_eol_deferred;
++    g_ta_eol_deferred = 0;
++}
++
+ void dc_pvr_wait_vblank(DCHardware *hw) {
+     hw->vblank_count++;
+ 
+--- a/include/hal/dc_hardware.h
++++ b/include/hal/dc_hardware.h
+@@ -176,6 +176,8 @@
+ /* Set a bit in SB_ISTNRM. For parts of the model that finish something a
+  * game is waiting on and have no DCHardware of their own. */
+ void dc_hw_raise_istnrm(int bit);
++void dc_hw_raise_ta_eol(int bit);
++void dc_hw_flush_ta_eol(void);
+ 
+ /* Pending SB_ISTNRM bits, without counting as a read of the register. */
+ uint32_t dc_hw_get_istnrm(DCHardware *hw);
+--- a/src/hal/pvr2_ta.c
++++ b/src/hal/pvr2_ta.c
+@@ -364,7 +364,7 @@
+          * translucent and translucent modifier are consecutive; punch-through
+          * sits on its own bit. */
+         static const int eol_bit[8] = { 7, 8, 9, 10, 21, 21, 21, 21 };
+-        dc_hw_raise_istnrm(eol_bit[open_list & 7]);
++        dc_hw_raise_ta_eol(eol_bit[open_list & 7]);
+         g_ta.strip_count = 0;
+         break;
+     }
+--- a/src/recompiler/sh4_cpu.c
++++ b/src/recompiler/sh4_cpu.c
+@@ -425,6 +425,8 @@
+ 
+     if (g_in_irq) { g_irq_reentrant++; return; }
+ 
++    dc_hw_flush_ta_eol();   /* TA list-end bits raised during the last dispatch */
++
+     /* Raising is on the clock; delivering is not. With nothing pending the
+      * only question is whether 16ms have passed, and asking costs a clock read
+      * - so ask at the old rate. With something pending the question is whether

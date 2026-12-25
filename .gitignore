@@ -1,0 +1,33 @@
+# generated output — never commit recompiled game code
+src/game/
+include/game/
+src/loader/
+include/loader/
+build/
+*.o
+*.a
+*.so
+
+# disc-derived data — stays local
+disc/*.BIN
+disc/*.bin
+disc/*.iso
+disc/*.raw
+disc/*.gdi
+*.iso
+
+# scratch
+__pycache__/
+logs/*.tmp
+
+# function maps / derived analyses from the game image - local only
+disc/*.json
+
+# packaged output (AppImage etc.) - local only
+output/
+*.AppImage
+
+# disc tracks / extra dumps
+*.gdi
+track*.bin
+build_*/

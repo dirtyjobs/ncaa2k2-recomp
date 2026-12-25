@@ -1,0 +1,54 @@
+--- a/src/platform/platform_sdl2.c
++++ b/src/platform/platform_sdl2.c
+@@ -8,6 +8,7 @@
+ #include "recompiler/sh4_cpu.h"
+ #include "hal/dc_hardware.h"
+ #include <stdio.h>
++#include <stdlib.h>
+ #include <stdbool.h>
+ #include <time.h>
+ 
+@@ -118,6 +119,26 @@
+ static SDL_Window *g_window = NULL;
+ static SDL_GLContext g_gl_context = NULL;
+ static SDL_GameController *g_pad = NULL;
++/* 0075 stick deadzone: raw SDL axis counts ignored around centre before
++ * scaling to the Dreamcast's 8-bit -128..127. Without it a controller that
++ * rests a few counts off centre keeps the game's stick input alive and the
++ * player drifts. DCRECOMP_STICK_DZ overrides the threshold (raw counts,
++ * 0..32767). */
++static int joy_axis_to_stick(int v)
++{
++    static int dz = -1;
++    if (dz < 0) {
++        const char *e = getenv("DCRECOMP_STICK_DZ");
++        dz = e ? atoi(e) : 8000;
++        if (dz < 0) dz = 0;
++        if (dz > 30000) dz = 30000;
++    }
++    if (v > -dz && v < dz)
++        return 0;
++    if (v > 0)
++        return (v - dz) * 127 / (32767 - dz);
++    return (v + dz) * 127 / (32767 - dz);
++}
+ static SDL_AudioDeviceID g_audio_dev = 0;
+ static bool g_running = true;
+ 
+@@ -254,14 +275,10 @@
+                  * (kickoff direction) and the D-pad for its own actions (player
+                  * switch); synthesising D-pad bits from the stick made both
+                  * fire at once. */
+-                { int jx = v * 127 / 32767;
+-                  if (jx < -128) jx = -128; if (jx > 127) jx = 127;
+-                  ctrl->joyx = (int8_t)jx; }
++                ctrl->joyx = (int8_t)joy_axis_to_stick(v);
+                 break;
+             case SDL_CONTROLLER_AXIS_LEFTY:
+-                { int jy = v * 127 / 32767;
+-                  if (jy < -128) jy = -128; if (jy > 127) jy = 127;
+-                  ctrl->joyy = (int8_t)jy; }
++                ctrl->joyy = (int8_t)joy_axis_to_stick(v);
+                 break;
+             default: break;
+             }

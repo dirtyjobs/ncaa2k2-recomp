@@ -1,0 +1,70 @@
+#!/bin/sh
+# NCAA College Football 2K2 recompilation - AppImage launcher
+HERE="$(dirname "$(readlink -f "$0")")"
+export LD_LIBRARY_PATH="$HERE/usr/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+export DCRECOMP_GDROM=1
+export DCRECOMP_BOOT_LOADER=1
+export DCRECOMP_WINDOW=1
+export DCRECOMP_KEEP_SAMPLER=1
+export DCRECOMP_TA_ASYNC=1
+
+WORK="${XDG_DATA_HOME:-$HOME/.local/share}/ncaa2k2"
+mkdir -p "$WORK/disc"
+
+DISC_ARG="$1"
+if [ -n "$DISC_ARG" ]; then
+    shift
+fi
+if [ -z "$DISC_ARG" ] && [ -f "$WORK/disc_dir" ]; then
+    DISC_ARG="$(cat "$WORK/disc_dir")"
+fi
+if [ -z "$DISC_ARG" ]; then
+    if [ -f "$WORK/disc/track03.bin" ] || [ -f "$WORK/disc/1ST_READ.BIN" ]; then
+        DISC_ARG="$WORK/disc"
+    fi
+fi
+if [ -z "$DISC_ARG" ]; then
+    cat >&2 <<'EOF'
+NCAA College Football 2K2 recompilation needs your own copy of the game.
+
+Usage:
+  NCAA2K2Recomp-linux-x86_64-v0.1.0.AppImage /path/to/gdi-folder
+
+Point it at the folder holding your GDI tracks (track01.bin, track03.bin,
+track05.bin and the .gdi), or at the .gdi file itself. The path is remembered
+for next time. No game files are included in this AppImage.
+EOF
+    exit 2
+fi
+
+case "$DISC_ARG" in
+    *.gdi|*.GDI) DISC_DIR="$(dirname "$(readlink -f "$DISC_ARG")")" ;;
+    *)           DISC_DIR="$(readlink -f "$DISC_ARG")" ;;
+esac
+if [ ! -d "$DISC_DIR" ]; then
+    echo "error: $DISC_ARG is not a directory or .gdi file" >&2
+    exit 2
+fi
+printf '%s\n' "$DISC_DIR" > "$WORK/disc_dir"
+export DCRECOMP_GDI_DIR="$DISC_DIR"
+
+BOOT="$WORK/disc/1ST_READ.BIN"
+if [ ! -f "$BOOT" ]; then
+    if command -v python3 >/dev/null 2>&1; then
+        python3 "$HERE/usr/libexec/ncaa2k2/extract_1st_read.py" "$DISC_DIR" "$BOOT" || exit 1
+    else
+        echo "error: python3 is needed once to extract 1ST_READ.BIN from your GDI dump" >&2
+        exit 1
+    fi
+fi
+
+if [ ! -f "$WORK/disc/vmu.bin" ] && [ -f "$HERE/usr/share/ncaa2k2/vmu.bin" ]; then
+    cp "$HERE/usr/share/ncaa2k2/vmu.bin" "$WORK/disc/vmu.bin"
+fi
+
+cd "$WORK" || exit 1
+if [ -t 1 ]; then
+    exec "$HERE/usr/bin/ncaa2k2-gl" "$BOOT" "$@"
+else
+    exec "$HERE/usr/bin/ncaa2k2-gl" "$BOOT" "$@" > "$WORK/play.log" 2>&1
+fi

@@ -1,0 +1,49 @@
+--- a/src/hal/dc_hardware.c
++++ b/src/hal/dc_hardware.c
+@@ -1778,7 +1778,7 @@
+             bool slot1_vmu = has_device && (reci & 0x1F) == 0x01;
+             if (slot1_vmu && getenv("DCRECOMP_MAPLE_DBG")) {
+                 static int dbg = 0;
+-                if (dbg < 60) {
++                if (dbg < 4000 && (command == 0x01 || command == 0x0A || command == 0x0C)) {
+                     dbg++;
+                     printf("[VMU] cmd=0x%02X len=%u words: %08X %08X %08X %08X\n",
+                            command, (frame_header >> 24) & 0xFF,
+@@ -1869,19 +1869,29 @@
+                     break;
+                 }
+                 case 0x0C: { /* MDCF_BlockWrite */
+-                    uint32_t xo = p_data[2];
++                    uint32_t bph = p_data[2];
++                    uint32_t sw = __builtin_bswap32(bph);
+                     if (vfn == 0x04000000u) { /* LCD: 192 bytes */
+                         vmu_ensure_loaded();
+                         memcpy(g_vmu_lcd, in_bytes + 12, 192);
+                         resp[0] = 0x07 | (src_addr << 8) | (dst_addr << 16);
+-                    } else if (vfn == 0x02000000u) { /* storage: 512 bytes */
+-                        uint32_t blk = (uint32_t)(__builtin_bswap32(xo) & 0xFFu);
++                    } else if (vfn == 0x02000000u) { /* storage: 4 phases of 128 B per block */
++                        uint32_t blk = sw & 0xFFFFu;
++                        uint32_t phase = (sw >> 16) & 0xFFu;
++                        uint32_t len_words = (frame_header >> 24) & 0xFFu;
++                        uint32_t wlen = len_words > 2 ? (len_words - 2) * 4u : 0u;
++                        uint32_t wadr = blk * 512u + phase * 128u;
+                         vmu_ensure_loaded();
+-                        memcpy(g_vmu_flash + blk * 512, in_bytes + 12, 512);
+-                        if (g_vmu_file && fseek(g_vmu_file, (long)blk * 512, SEEK_SET) == 0) {
+-                            fwrite(g_vmu_flash + blk * 512, 1, 512, g_vmu_file);
+-                            fflush(g_vmu_file);
+-                            printf("[MAPLE] VMU block %02X written\n", blk);
++                        if (wadr + wlen > sizeof g_vmu_flash) {
++                            resp[0] = 0xFB | (src_addr << 8) | (dst_addr << 16);
++                            break;
++                        }
++                        if (wlen) {
++                            memcpy(g_vmu_flash + wadr, in_bytes + 12, wlen);
++                            if (g_vmu_file && fseek(g_vmu_file, (long)wadr, SEEK_SET) == 0) {
++                                fwrite(g_vmu_flash + wadr, 1, wlen, g_vmu_file);
++                                fflush(g_vmu_file);
++                            }
+                         }
+                         resp[0] = 0x07 | (src_addr << 8) | (dst_addr << 16);
+                     } else {

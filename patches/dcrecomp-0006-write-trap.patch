@@ -1,0 +1,122 @@
+diff --git a/src/recompiler/sh4_cpu.c b/src/recompiler/sh4_cpu.c
+index 6f0703b..3e5bf7a 100644
+--- a/src/recompiler/sh4_cpu.c
++++ b/src/recompiler/sh4_cpu.c
+@@ -13,6 +13,9 @@
+ #include <stdlib.h>
+ #include <string.h>
+ #include <stdio.h>
++#ifndef _WIN32
++#include <execinfo.h>
++#endif
+ 
+ /* Native backtrace of the recompiled call chain.
+  *
+@@ -148,6 +151,75 @@ static void watch_check(uint32_t addr, uint32_t val) {
+     }
+ }
+ 
++/* ---- write trap (dc-ncaa2k2) ------------------------------------------
++ * DCRECOMP_WTRAP=0xADDR [DCRECOMP_WTRAPLEN=0x80]: print every store whose
++ * translated physical address lands in the window. Answers "what wrote this
++ * page", which grep cannot when the store is register-relative in 248 MB of
++ * generated C. The native chain names the generated func_XXXXXXXX. */
++static uint32_t g_wtrap_lo = 0, g_wtrap_hi = 0;
++static int g_wtrap_init = 0;
++static unsigned long g_wtrap_hits = 0;
++
++static void wtrap_check(uint32_t phys, uint32_t val, int sz) {
++    if (!g_wtrap_init) {
++        const char *e = getenv("DCRECOMP_WTRAP");
++        if (e) {
++            g_wtrap_lo = (uint32_t)strtoul(e, NULL, 0);
++            { const char *l = getenv("DCRECOMP_WTRAPLEN");
++              g_wtrap_hi = g_wtrap_lo + (l ? (uint32_t)strtoul(l, NULL, 0) : 0x80u); }
++        }
++        g_wtrap_init = 1;
++    }
++    if (!g_wtrap_lo) return;
++    if ((phys & 0x1FFFFFFFu) < (g_wtrap_lo & 0x1FFFFFFFu)) return;
++    if ((phys & 0x1FFFFFFFu) >= (g_wtrap_hi & 0x1FFFFFFFu)) return;
++    g_wtrap_hits++;
++    if (g_wtrap_hits > 600 && (g_wtrap_hits % 1000) != 0) return;
++    printf("[WTRAP] #%lu sz%d phys=0x%08X val=0x%08X pc=0x%08X pr=0x%08X "
++           "sr=0x%08X r15=0x%08X gbr=0x%08X\n",
++           g_wtrap_hits, sz, phys, val,
++           g_cpu_ref ? g_cpu_ref->pc : 0, g_cpu_ref ? g_cpu_ref->pr : 0,
++           g_cpu_ref ? g_cpu_ref->sr : 0,
++           g_cpu_ref ? g_cpu_ref->r[15] : 0, g_cpu_ref ? g_cpu_ref->gbr : 0);
++#ifndef _WIN32
++    { void *fr[16]; int k = backtrace(fr, 16), i;
++      printf("[WTRAP]   chain:");
++      for (i = 1; i < k && i < 14; i++) printf(" %p", fr[i]);
++      printf("\n"); }
++#endif
++    fflush(stdout);
++}
++
++/* Read trap (dc-ncaa2k2): DCRECOMP_RTRAP=0xADDR [DCRECOMP_RTRAPLEN=0x80]
++ * prints every load whose translated physical address lands in the window,
++ * with the *virtual* address that produced it - which distinguishes "this
++ * page was overwritten" from "this address is being remapped". */
++static uint32_t g_rtrap_lo = 0, g_rtrap_hi = 0;
++static int g_rtrap_init = 0;
++static unsigned long g_rtrap_hits = 0;
++
++static void rtrap_check(uint32_t vaddr, uint32_t phys, uint32_t val) {
++    if (!g_rtrap_init) {
++        const char *e = getenv("DCRECOMP_RTRAP");
++        if (e) {
++            g_rtrap_lo = (uint32_t)strtoul(e, NULL, 0);
++            { const char *l = getenv("DCRECOMP_RTRAPLEN");
++              g_rtrap_hi = g_rtrap_lo + (l ? (uint32_t)strtoul(l, NULL, 0) : 0x80u); }
++        }
++        g_rtrap_init = 1;
++    }
++    if (!g_rtrap_lo) return;
++    if ((phys & 0x1FFFFFFFu) < (g_rtrap_lo & 0x1FFFFFFFu)) return;
++    if ((phys & 0x1FFFFFFFu) >= (g_rtrap_hi & 0x1FFFFFFFu)) return;
++    g_rtrap_hits++;
++    if (g_rtrap_hits > 200 && (g_rtrap_hits % 2000) != 0) return;
++    printf("[RTRAP] #%lu vaddr=0x%08X phys=0x%08X val=0x%08X pc=0x%08X pr=0x%08X r9=0x%08X\n",
++           g_rtrap_hits, vaddr, phys, val,
++           g_cpu_ref ? g_cpu_ref->pc : 0, g_cpu_ref ? g_cpu_ref->pr : 0,
++           g_cpu_ref ? g_cpu_ref->r[9] : 0);
++    fflush(stdout);
++}
++
+ /* External hardware reference (set during init) */
+ static DCHardware *g_hardware = NULL;
+ static SH4CPU *g_cpu_ref = NULL;
+@@ -895,6 +967,7 @@ uint32_t sh4_read32(SH4CPU *cpu, uint32_t addr) {
+     }
+ 
+     if (phys >= DC_RAM_BASE && phys < DC_RAM_BASE + cpu->ram_size) {
++        rtrap_check(addr, phys, *(uint32_t *)(cpu->ram + (phys & cpu->ram_mask)));
+         return *(uint32_t *)(cpu->ram + (phys & cpu->ram_mask));
+     }
+     if (phys >= DC_VRAM_BASE && phys < DC_VRAM_BASE + DC_VRAM_SIZE) {
+@@ -966,6 +1039,7 @@ float sh4_read_float(SH4CPU *cpu, uint32_t addr) {
+ void sh4_write8(SH4CPU *cpu, uint32_t addr, uint8_t val) {
+     watch_check(addr, (uint32_t)val);
+     uint32_t phys = translate_addr(addr);
++    wtrap_check(phys, (uint32_t)val, 1);
+ 
+     if (phys >= DC_RAM_BASE && phys < DC_RAM_BASE + cpu->ram_size) {
+         /* Protect allocator vtable data from byte writes */
+@@ -998,6 +1072,7 @@ void sh4_write8(SH4CPU *cpu, uint32_t addr, uint8_t val) {
+ void sh4_write16(SH4CPU *cpu, uint32_t addr, uint16_t val) {
+     watch_check(addr, (uint32_t)val);
+     uint32_t phys = translate_addr(addr);
++    wtrap_check(phys, (uint32_t)val, 2);
+ 
+     if (phys >= DC_RAM_BASE && phys < DC_RAM_BASE + cpu->ram_size) {
+         *(uint16_t *)(cpu->ram + (phys & cpu->ram_mask)) = val;
+@@ -1119,6 +1194,7 @@ void sh4_write32(SH4CPU *cpu, uint32_t addr, uint32_t val) {
+ 
+     /* Normal address translation */
+     uint32_t phys = translate_addr(addr);
++    wtrap_check(phys, val, 4);
+ 
+     if (phys >= DC_RAM_BASE && phys < DC_RAM_BASE + cpu->ram_size) {
+         /* Protect allocator vtable data (4 function pointers at 0x0C1733A4-0x0C1733B0)

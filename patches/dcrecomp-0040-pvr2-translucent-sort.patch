@@ -1,0 +1,63 @@
+--- a/src/hal/pvr2_render.c
++++ b/src/hal/pvr2_render.c
+@@ -1291,6 +1291,52 @@
+            ((bz & 0x7F800000u) != 0x7F800000u);
+ }
+ 
++typedef struct { float z; int idx; } TransTriKey;
++
++static int trans_key_cmp(const void *pa, const void *pb) {
++    const TransTriKey *a = (const TransTriKey *)pa;
++    const TransTriKey *b = (const TransTriKey *)pb;
++    if (a->z < b->z) return -1;
++    if (a->z > b->z) return 1;
++    return (a->idx < b->idx) ? -1 : (a->idx > b->idx) ? 1 : 0;
++}
++
++/* Flycast sortTriangles(): translucent triangles are sorted per triangle by
++ * the minimum z (hardware 1/w) among their vertices, farthest first, stable.
++ * Submission order alone blends overlapping translucency in the wrong order. */
++static void sort_translucent_tris(PVR2RenderVertex *verts, int total) {
++    int ntris = total / 3;
++    if (ntris < 2) return;
++    static TransTriKey *keys;
++    static int keys_cap;
++    static PVR2RenderVertex *tmp;
++    static int tmp_cap;
++    if (keys_cap < ntris) {
++        TransTriKey *nk = (TransTriKey *)realloc(keys, (size_t)ntris * sizeof(*nk));
++        if (!nk) return;
++        keys = nk;
++        keys_cap = ntris;
++    }
++    if (tmp_cap < total) {
++        PVR2RenderVertex *nt = (PVR2RenderVertex *)realloc(tmp, (size_t)total * sizeof(*nt));
++        if (!nt) return;
++        tmp = nt;
++        tmp_cap = total;
++    }
++    for (int t = 0; t < ntris; t++) {
++        const PVR2RenderVertex *v = &verts[t * 3];
++        float z = v[0].z;
++        if (v[1].z < z) z = v[1].z;
++        if (v[2].z < z) z = v[2].z;
++        keys[t].z = z;
++        keys[t].idx = t;
++    }
++    qsort(keys, (size_t)ntris, sizeof(*keys), trans_key_cmp);
++    for (int t = 0; t < ntris; t++)
++        memcpy(&tmp[t * 3], &verts[keys[t].idx * 3], 3 * sizeof(*verts));
++    memcpy(verts, tmp, (size_t)total * sizeof(*verts));
++}
++
+ static int filter_finite_tris(const PVR2TriList *list) {
+     int ntris = list->count / 3;
+     if (g_tri_cap < list->count) {
+@@ -1432,6 +1478,7 @@
+         if (list && list->count > 0) {
+             int total = filter_finite_tris(list);
+             if (total >= 3) {
++            sort_translucent_tris(g_tri_buf, total);
+             const PVR2RenderVertex *verts = g_tri_buf;
+             glBufferData(GL_ARRAY_BUFFER,
+                          (GLsizeiptr)(total * sizeof(PVR2RenderVertex)),

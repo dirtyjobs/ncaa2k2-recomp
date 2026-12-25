@@ -1,0 +1,57 @@
+--- a/src/hal/dc_hardware.c
++++ b/src/hal/dc_hardware.c
+@@ -1718,6 +1718,12 @@
+ }
+ 
+ /* Process Maple DMA command table */
++/* Re-arm the PADSEQ clock: its next maple poll becomes t=0. Called at the
++ * loader -> game hand-off (and at plain start) so both boot paths feed the pad
++ * script on the same timeline; the loader boot took ~0.6 s before this. */
++static int g_padseq_rearm = 1;
++void dc_hw_padseq_restart(void) { g_padseq_rearm = 1; }
++
+ void dc_maple_dma(DCHardware *hw, uint32_t mdstar) {
+     uint8_t *ram = sh4_get_ram_ptr();
+     if (!ram) return;
+@@ -1967,11 +1973,28 @@
+                          * (seconds since first poll) overrides it over time. */
+                         { static int t0_set = 0; static struct timespec t0;
+                           const char *pe = getenv("DCRECOMP_PADSEQ");
+-                          if (!t0_set) { clock_gettime(CLOCK_MONOTONIC, &t0); t0_set = 1; }
++                          /* PADSEQ time zero: the first poll, or the first poll
++                           * after dc_hw_padseq_restart() (the loader-mode hand-off
++                           * calls it so input timing starts with the game, not with
++                           * the boot loader). */
++                          if (!t0_set || g_padseq_rearm) {
++                              clock_gettime(CLOCK_MONOTONIC, &t0); t0_set = 1; g_padseq_rearm = 0;
++                          }
+                           if (pe) {
+                               struct timespec now; double t; uint32_t mask = 0;
+-                              clock_gettime(CLOCK_MONOTONIC, &now);
+-                              t = (double)(now.tv_sec - t0.tv_sec) + (double)(now.tv_nsec - t0.tv_nsec) / 1e9;
++                              /* DCRECOMP_PADSEQ_FRAMES=1: time on rendered game
++                               * frames (60 per script second) instead of wall
++                               * clock, so the same script lands on the same
++                               * game frames every run. */
++                              static int fr_mode = -1; static uint64_t fr0 = 0; static int fr0_set = 0;
++                              if (fr_mode < 0) fr_mode = getenv("DCRECOMP_PADSEQ_FRAMES") ? 1 : 0;
++                              if (fr_mode) {
++                                  if (!fr0_set || g_padseq_rearm) { fr0 = (uint64_t)hw->frame_count; fr0_set = 1; g_padseq_rearm = 0; }
++                                  t = (double)((uint64_t)hw->frame_count - fr0) / 60.0;
++                              } else {
++                                  clock_gettime(CLOCK_MONOTONIC, &now);
++                                  t = (double)(now.tv_sec - t0.tv_sec) + (double)(now.tv_nsec - t0.tv_nsec) / 1e9;
++                              }
+                               while (*pe) {
+                                   char *endp; double ts; uint32_t mv; double d;
+                                   ts = strtod(pe, &endp);
+--- a/include/hal/dc_hardware.h
++++ b/include/hal/dc_hardware.h
+@@ -206,6 +206,7 @@
+ /* Controller operations */
+ void dc_maple_init(DCHardware *hw);
+ void dc_maple_poll(DCHardware *hw);
++void dc_hw_padseq_restart(void);
+ void dc_maple_dma(DCHardware *hw, uint32_t mdstar);
+ MapleController* dc_maple_get_controller(DCHardware *hw, int port);
+ 

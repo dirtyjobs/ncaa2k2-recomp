@@ -1,0 +1,637 @@
+--- a/include/hal/pvr2.h
++++ b/include/hal/pvr2.h
+@@ -35,7 +35,7 @@
+     float x, y, z;       /* Screen-space coords (z = 1/w) */
+     float u, v;          /* Texture coordinates */
+     float r, g, b, a;    /* Base color (RGBA 0-1) */
+-    float or_, og_, ob_; /* Offset color RGB (added when PCW.Offset) */
++    float or_, og_, ob_, oa_; /* Offset color RGBA (RGB added when PCW.Offset, A = vertex fog) */
+     int mat;             /* Material (polygon header state) index */
+ } PVR2RenderVertex;
+ 
+--- a/src/hal/pvr2_ta.c
++++ b/src/hal/pvr2_ta.c
+@@ -24,7 +24,7 @@
+ 
+     /* Face color (for intensity vertex types) */
+     float face_r, face_g, face_b, face_a;
+-    float face_or, face_og, face_ob;
++    float face_or, face_og, face_ob, face_oa;
+ 
+     /* Strip → triangle conversion */
+     PVR2RenderVertex strip_prev[2];
+@@ -250,7 +250,7 @@
+     int col_type = (g_ta.pcw >> 4) & 3;
+     int offset_bit = (g_ta.pcw >> 2) & 1;
+     int volume_bit = (g_ta.pcw >> 6) & 1;
+-    g_ta.face_or = g_ta.face_og = g_ta.face_ob = 0.0f;
++    g_ta.face_or = g_ta.face_og = g_ta.face_ob = g_ta.face_oa = 0.0f;
+     if (col_type == 2 || col_type == 3) {
+         union { uint32_t u; float f; } c;
+         if (size >= 64) {
+@@ -260,6 +260,7 @@
+             c.u = data[11]; g_ta.face_b = c.f;
+             if (offset_bit && !volume_bit) {
+                 /* Type 2 header: base colour at data[8..11], offset at data[12..15] */
++                c.u = data[12]; g_ta.face_oa = c.f;
+                 c.u = data[13]; g_ta.face_or = c.f;
+                 c.u = data[14]; g_ta.face_og = c.f;
+                 c.u = data[15]; g_ta.face_ob = c.f;
+@@ -333,7 +334,7 @@
+         c.u = data[4]; v.u = c.f;
+         c.u = data[5]; v.v = c.f;
+         unpack_color(data[6], &v.r, &v.g, &v.b, &v.a);
+-        { float oa; unpack_color(data[7], &v.or_, &v.og_, &v.ob_, &oa); }
++        unpack_color(data[7], &v.or_, &v.og_, &v.ob_, &v.oa_);
+         break;
+ 
+     case 4: /* Textured, packed color, 16-bit UV */
+@@ -344,7 +345,7 @@
+         v.u = uv_half_to_float((uint16_t)(data[4] >> 16));
+         v.v = uv_half_to_float((uint16_t)(data[4] & 0xFFFF));
+         unpack_color(data[6], &v.r, &v.g, &v.b, &v.a);
+-        { float oa; unpack_color(data[7], &v.or_, &v.og_, &v.ob_, &oa); }
++        unpack_color(data[7], &v.or_, &v.og_, &v.ob_, &v.oa_);
+         break;
+ 
+     case 5: /* Textured, float RGBA, 32-bit UV (64-byte) */
+@@ -358,6 +359,7 @@
+         c.u = data[9];  v.r = c.f;
+         c.u = data[10]; v.g = c.f;
+         c.u = data[11]; v.b = c.f;
++        c.u = data[12]; v.oa_ = c.f;
+         c.u = data[13]; v.or_ = c.f;
+         c.u = data[14]; v.og_ = c.f;
+         c.u = data[15]; v.ob_ = c.f;
+@@ -374,6 +376,7 @@
+         c.u = data[9];  v.r = c.f;
+         c.u = data[10]; v.g = c.f;
+         c.u = data[11]; v.b = c.f;
++        c.u = data[12]; v.oa_ = c.f;
+         c.u = data[13]; v.or_ = c.f;
+         c.u = data[14]; v.og_ = c.f;
+         c.u = data[15]; v.ob_ = c.f;
+@@ -397,6 +400,7 @@
+             v.or_ = g_ta.face_or * oi;
+             v.og_ = g_ta.face_og * oi;
+             v.ob_ = g_ta.face_ob * oi;
++            v.oa_ = g_ta.face_oa;
+         }
+         break;
+ 
+@@ -418,6 +422,7 @@
+             v.or_ = g_ta.face_or * oi;
+             v.og_ = g_ta.face_og * oi;
+             v.ob_ = g_ta.face_ob * oi;
++            v.oa_ = g_ta.face_oa;
+         }
+         break;
+ 
+@@ -453,7 +458,7 @@
+             c.u = data[off[k][1]]; q[k].y = c.f;
+             c.u = data[off[k][2]]; q[k].z = c.f;
+             unpack_color(g_ta.sprite_color, &q[k].r, &q[k].g, &q[k].b, &q[k].a);
+-            { float oa; unpack_color(g_ta.sprite_offs, &q[k].or_, &q[k].og_, &q[k].ob_, &oa); }
++            unpack_color(g_ta.sprite_offs, &q[k].or_, &q[k].og_, &q[k].ob_, &q[k].oa_);
+             q[k].mat = g_ta.current_material;
+         }
+         if (g_ta.vert_type == 16) {
+--- a/src/hal/pvr2_render.c
++++ b/src/hal/pvr2_render.c
+@@ -14,6 +14,7 @@
+ #include <stdlib.h>
+ #include <stdio.h>
+ #include <string.h>
++#include <math.h>
+ 
+ #ifdef HAS_OPENGL
+ 
+@@ -29,10 +30,15 @@
+ static GLint  g_u_usealpha;
+ static GLint  g_u_ignoretexa;
+ static GLint  g_u_offset;
+-static GLint  g_u_flipu;
+-static GLint  g_u_flipv;
+ static GLint  g_u_alphatest;
++static GLint  g_u_fogctrl;
++static GLint  g_u_fogdensity;
++static GLint  g_u_fogcolram;
++static GLint  g_u_fogcolvert;
++static GLint  g_u_fogtable;
+ static GLuint g_white_tex;
++static GLuint g_fog_tex;
++static uint64_t g_fog_sig;
+ static int    g_width = 640;
+ static int    g_height = 480;
+ 
+@@ -42,10 +48,11 @@
+     "layout(location = 0) in vec3 aPos;\n"
+     "layout(location = 1) in vec2 aUV;\n"
+     "layout(location = 2) in vec4 aColor;\n"
+-    "layout(location = 3) in vec3 aOffset;\n"
++    "layout(location = 3) in vec4 aOffset;\n"
+     "out vec2 vUV;\n"
+     "out vec4 vColor;\n"
+-    "out vec3 vOffset;\n"
++    "out vec4 vOffset;\n"
++    "out float vDepth;\n"
+     "uniform vec2 uScreenSize;\n"
+     "void main() {\n"
+     "    float x = (aPos.x / uScreenSize.x) * 2.0 - 1.0;\n"
+@@ -56,39 +63,54 @@
+     "    vUV = aUV;\n"
+     "    vColor = aColor;\n"
+     "    vOffset = aOffset;\n"
++    "    vDepth = aPos.z;\n"
+     "}\n";
+ 
+ /* Fragment shader: sample texture according to the polygon's TSP, combine
+- * with the vertex colour using the shading instruction. */
++ * with the vertex colour using the shading instruction, then apply fog. */
+ static const char *frag_shader_src =
+     "#version 330 core\n"
+     "in vec2 vUV;\n"
+     "in vec4 vColor;\n"
+-    "in vec3 vOffset;\n"
++    "in vec4 vOffset;\n"
++    "in highp float vDepth;\n"
+     "out vec4 FragColor;\n"
+     "uniform sampler2D uTex;\n"
++    "uniform sampler2D uFogTable;\n"
+     "uniform int uTextured;\n"
+     "uniform int uShade;\n"
+     "uniform int uUseAlpha;\n"
+     "uniform int uIgnoreTexA;\n"
+     "uniform int uOffset;\n"
+-    "uniform int uFlipU;\n"
+-    "uniform int uFlipV;\n"
+     "uniform float uAlphaTest;\n"
++    "uniform int uFogCtrl;\n"
++    "uniform float uFogDensity;\n"
++    "uniform vec3 uFogColRam;\n"
++    "uniform vec3 uFogColVert;\n"
++    "highp float fog_mode2(highp float z) {\n"
++    "    highp float v = clamp(uFogDensity * z, 1.0, 255.9999);\n"
++    "    float e = floor(log2(v));\n"
++    "    highp float m = v * 16.0 / pow(2.0, e) - 16.0;\n"
++    "    float idx = floor(m) + e * 16.0 + 0.5;\n"
++    "    vec4 fc = texture(uFogTable, vec2(idx / 128.0, 0.75 - (m - floor(m)) / 2.0));\n"
++    "    return fc.r;\n"
++    "}\n"
+     "void main() {\n"
+     "    vec4 c = vColor;\n"
+     "    if (uUseAlpha == 0 || uTextured == 0) c.a = 1.0;\n"
++    "    if (uFogCtrl == 3) c = vec4(uFogColRam, fog_mode2(vDepth));\n"
+     "    if (uTextured != 0) {\n"
+-    "        vec2 uv = vec2(uFlipU != 0 ? 1.0 - vUV.x : vUV.x,\n"
+-    "                       uFlipV != 0 ? 1.0 - vUV.y : vUV.y);\n"
+-    "        vec4 t = texture(uTex, uv);\n"
++    "        vec4 t = texture(uTex, vUV);\n"
+     "        if (uIgnoreTexA != 0) t.a = 1.0;\n"
+     "        if (uShade == 0) c = t;\n"
+     "        else if (uShade == 1) { c.rgb *= t.rgb; c.a = t.a; }\n"
+     "        else if (uShade == 2) c.rgb = mix(c.rgb, t.rgb, t.a);\n"
+     "        else c *= t;\n"
+-    "        if (uOffset != 0) c.rgb += vOffset;\n"
++    "        if (uOffset != 0) c.rgb += vOffset.rgb;\n"
+     "    }\n"
++    "    if (uFogCtrl == 0) c.rgb = mix(c.rgb, uFogColRam, fog_mode2(vDepth));\n"
++    "    if (uFogCtrl == 1 && uOffset != 0)\n"
++    "        c.rgb = mix(c.rgb, uFogColVert, clamp(vOffset.a, 0.0, 1.0));\n"
+     "    if (uAlphaTest >= 0.0 && c.a < uAlphaTest) discard;\n"
+     "    FragColor = c;\n"
+     "}\n";
+@@ -193,7 +215,6 @@
+     t->fmt = (int)((t->tcw >> 27) & 7);
+     if (t->fmt == 7) t->fmt = 0;
+     if (t->fmt == 4) t->fmt = 2;          /* bumpmap: draw as 4444 */
+-    if (t->fmt == 3) return 0;            /* YUV422 not supported */
+     t->vq = (int)((t->tcw >> 30) & 1);
+     t->mip = (int)((t->tcw >> 31) & 1);
+     t->scan = (int)((t->tcw >> 26) & 1);
+@@ -202,32 +223,26 @@
+     t->pal8 = (t->fmt == 6);
+     t->paletted = t->pal4 || t->pal8;
+     if (t->paletted) { t->scan = 0; t->stride_sel = 0; }
+-    if (t->scan && (t->paletted || t->fmt > 2)) t->scan = 0;
+     t->addr = ((t->tcw & 0x1FFFFF) << 3) & 0x7FFFFF;
+     t->w = 8 << t->texU;
+     t->h = 8 << t->texV;
+     if (t->mip) t->h = t->w;
+     t->bpp = t->pal4 ? 4 : t->pal8 ? 8 : 16;
+     t->stride_pixels = (uint32_t)t->w;
+-    if (t->scan) {
+-        if (t->vq) return 0;              /* planar VQ not supported */
+-        if (t->stride_sel) {
+-            uint32_t tc = dc_hw_pvr_reg(0x005F80E4) & 31;
+-            t->stride_pixels = tc * 32;
+-            if (!t->stride_pixels) t->stride_pixels = (uint32_t)t->w;
+-        }
+-        t->data = t->vram + t->addr;
+-    } else if (t->vq) {
+-        uint32_t off = 0x800;
+-        if (t->mip) off = k_vq_mip[t->texU + 3];
+-        if (t->addr + off > DC_VRAM_SIZE) return 0;
+-        t->data = t->vram + t->addr + off;
+-    } else {
++    if (t->scan && t->stride_sel) {
++        uint32_t tc = dc_hw_pvr_reg(0x005F80E4) & 31;
++        t->stride_pixels = tc * 32;
++        if (!t->stride_pixels) t->stride_pixels = (uint32_t)t->w;
++    }
++    {
+         uint32_t off = 0;
+-        if (t->mip) off = (k_other_mip[t->texU + 3] * (uint32_t)t->bpp) / 8;
++        if (t->vq) off = t->mip ? k_vq_mip[t->texU + 3] : 0x800;
++        else if (t->mip && !t->scan) off = (k_other_mip[t->texU + 3] * (uint32_t)t->bpp) / 8;
+         if (t->addr + off > DC_VRAM_SIZE) return 0;
+         t->data = t->vram + t->addr + off;
+     }
++    if (t->vq && t->addr + 0x800 > DC_VRAM_SIZE) return 0;
++    t->cb = t->vram + t->addr;
+     if (t->data < t->vram || t->data >= t->vram + DC_VRAM_SIZE) return 0;
+     t->pal_ctrl = dc_hw_pvr_reg(0x005F8108) & 3;
+     t->pal = dc_hw_palette_ram();
+@@ -257,7 +272,12 @@
+         len = (uint32_t)t->w * (uint32_t)t->h * (uint32_t)t->bpp / 8;
+     }
+     if (t->vq) len += 0x800;
+-    if (t->scan) len = t->stride_pixels * (uint32_t)t->h * 2;
++    if (t->scan) {
++        /* planar: 4x1 blocks of 16bpp pixels (8 bytes) or 1 byte per block for VQ */
++        len = t->vq ? (t->stride_pixels * (uint32_t)t->h) / 4
++                    : t->stride_pixels * (uint32_t)t->h * 2;
++        t->vq ? (len += 0x800) : 0;
++    }
+     if (t->addr < DC_VRAM_SIZE) {
+         if (len > DC_VRAM_SIZE - t->addr) len = DC_VRAM_SIZE - t->addr;
+         sig = hash_bytes(sig, t->vram + t->addr, len);
+@@ -278,13 +298,70 @@
+     uint8_t *rgba = (uint8_t *)malloc((size_t)w * (size_t)h * 4);
+     if (!rgba) return NULL;
+ 
++#define RD16(p) ((uint16_t)((p)[0] | ((p)[1] << 8)))
++
++    if (fmt == 3) {
++        /* YUV422: two Y samples + shared U/V per 4 bytes; RGB conversion
++         * matches Flycast ConvertTwiddleYUV / ConvertPlanarYUV. */
++        #define PUTYUV(xx, yy, Y, Yu, Yv) do { \
++            int _yu = (int)(Yu) - 128, _yv = (int)(Yv) - 128; \
++            int _r = (int)(Y) + _yv * 11 / 8; \
++            int _g = (int)(Y) - (_yu * 11 + _yv * 22) / 32; \
++            int _b = (int)(Y) + _yu * 110 / 64; \
++            if (_r < 0) _r = 0; else if (_r > 255) _r = 255; \
++            if (_g < 0) _g = 0; else if (_g > 255) _g = 255; \
++            if (_b < 0) _b = 0; else if (_b > 255) _b = 255; \
++            size_t _o = (((size_t)(yy) * (size_t)w + (size_t)(xx)) << 2); \
++            rgba[_o] = (uint8_t)_r; rgba[_o + 1] = (uint8_t)_g; \
++            rgba[_o + 2] = (uint8_t)_b; rgba[_o + 3] = 255; \
++        } while (0)
++        #define YUV_FROM_4U16(p, X, Y) do { \
++            const uint16_t *_q = (const uint16_t *)(p); \
++            int _Y0 = (_q[0] >> 8) & 255, _Yu = _q[0] & 255; \
++            int _Y1 = (_q[2] >> 8) & 255, _Yv = _q[2] & 255; \
++            PUTYUV((X),     (Y), _Y0, _Yu, _Yv); \
++            PUTYUV((X) + 1, (Y), _Y1, _Yu, _Yv); \
++            _Y0 = (_q[1] >> 8) & 255; _Yu = _q[1] & 255; \
++            _Y1 = (_q[3] >> 8) & 255; _Yv = _q[3] & 255; \
++            PUTYUV((X),     (Y) + 1, _Y0, _Yu, _Yv); \
++            PUTYUV((X) + 1, (Y) + 1, _Y1, _Yu, _Yv); \
++        } while (0)
++        if (scan) {
++            /* Planar YUV: 4x1 pixels per 8 bytes, row-major. First u32 gives
++             * pixels 0,1 (Yu/Y0/Yv/Y1 bytes); second u32 gives pixels 2,3. */
++            for (int y = 0; y < h; y++)
++                for (int x = 0; x + 4 <= w; x += 4) {
++                    size_t off = ((size_t)y * stride_pixels + (size_t)x) * 2;
++                    if (addr + off + 7 >= DC_VRAM_SIZE) continue;
++                    const uint8_t *p = (t->vq ? cb + (size_t)(*(t->data + (y * (stride_pixels / 4) + (uint32_t)x / 4))) * 8
++                                              : data + off);
++                    for (int k = 0; k < 2; k++) {
++                        int Yu = p[k * 4 + 0], Y0 = p[k * 4 + 1], Yv = p[k * 4 + 2], Y1 = p[k * 4 + 3];
++                        PUTYUV(x + k * 2, y, Y0, Yu, Yv);
++                        PUTYUV(x + k * 2 + 1, y, Y1, Yu, Yv);
++                    }
++                }
++        } else {
++            for (int y = 0; y + 2 <= h; y += 2)
++                for (int x = 0; x + 2 <= w; x += 2) {
++                    uint32_t blk = twiddle_calc((uint32_t)x, (uint32_t)y, (uint32_t)w, (uint32_t)h) / 4;
++                    const uint8_t *p;
++                    if (vq) p = cb + (size_t)(data[blk]) * 8;
++                    else p = data + (blk << 3);
++                    YUV_FROM_4U16(p, x, y);
++                }
++        }
++        #undef PUTYUV
++        #undef YUV_FROM_4U16
++        return rgba;
++    }
++
+ #define PUT(xx, yy, raw, ispal, idx) do { \
+         uint8_t _o[4]; \
+         if (ispal) pal_unpack(pal[pal_base + (idx)], pal_ctrl, _o); \
+         else unpack16(fmt, (raw), _o); \
+         memcpy(rgba + (((size_t)(yy) * (size_t)w + (size_t)(xx)) << 2), _o, 4); \
+     } while (0)
+-#define RD16(p) ((uint16_t)((p)[0] | ((p)[1] << 8)))
+ 
+     if (!scan && pal4 && vq) {
+         for (int y = 0; y + 4 <= h; y += 4)
+@@ -359,6 +436,17 @@
+                 PUT(x + 1, y,     RD16(p + 4), 0, 0);
+                 PUT(x + 1, y + 1, RD16(p + 6), 0, 0);
+             }
++    } else if (scan && vq) {
++        /* Planar VQ: one byte per 2x2 block, row-major code indices. */
++        for (int y = 0; y + 2 <= h; y += 2)
++            for (int x = 0; x + 2 <= w; x += 2) {
++                size_t bi = (size_t)(y / 2) * (stride_pixels / 2) + (uint32_t)(x / 2);
++                const uint8_t *p = cb + (size_t)data[bi] * 8;
++                PUT(x,     y,     RD16(p + 0), 0, 0);
++                PUT(x,     y + 1, RD16(p + 2), 0, 0);
++                PUT(x + 1, y,     RD16(p + 4), 0, 0);
++                PUT(x + 1, y + 1, RD16(p + 6), 0, 0);
++            }
+     } else {
+         /* Planar / strided 16-bit: row-major pixels. */
+         for (int y = 0; y < h; y++)
+@@ -382,7 +470,7 @@
+     uint64_t sig;
+     GLuint tex;
+     int w, h;
+-    int filter, clampu, clampv;
++    int filter, clampu, clampv, flipu, flipv;
+ } TexEntry;
+ 
+ #define TEX_CACHE_SIZE 2048
+@@ -448,6 +536,8 @@
+     int filter = (int)((m->tsp >> 13) & 3);
+     int clampv = (int)((m->tsp >> 15) & 1);
+     int clampu = (int)((m->tsp >> 16) & 1);
++    int flipv = (int)((m->tsp >> 17) & 1);
++    int flipu = (int)((m->tsp >> 18) & 1);
+     if (e->filter != filter) {
+         glBindTexture(GL_TEXTURE_2D, e->tex);
+         GLint f = (filter == 0) ? GL_NEAREST : GL_LINEAR;
+@@ -455,17 +545,23 @@
+         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, f);
+         e->filter = filter;
+     }
+-    if (e->clampu != clampu) {
++    /* Flycast SetTextureRepeatMode: clamp wins; otherwise FlipU/V selects
++     * mirrored repeat (hardware flips the coordinate, not the image). */
++    if (e->clampu != clampu || e->flipu != flipu) {
+         glBindTexture(GL_TEXTURE_2D, e->tex);
+         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S,
+-                        clampu ? GL_CLAMP_TO_EDGE : GL_REPEAT);
++                        clampu ? GL_CLAMP_TO_EDGE
++                               : (flipu ? GL_MIRRORED_REPEAT : GL_REPEAT));
+         e->clampu = clampu;
++        e->flipu = flipu;
+     }
+-    if (e->clampv != clampv) {
++    if (e->clampv != clampv || e->flipv != flipv) {
+         glBindTexture(GL_TEXTURE_2D, e->tex);
+         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T,
+-                        clampv ? GL_CLAMP_TO_EDGE : GL_REPEAT);
++                        clampv ? GL_CLAMP_TO_EDGE
++                               : (flipv ? GL_MIRRORED_REPEAT : GL_REPEAT));
+         e->clampv = clampv;
++        e->flipv = flipv;
+     }
+     if (mat_idx >= 0 && mat_idx < 8192 && g_frame_stamp) {
+         g_mat_stamp[mat_idx] = g_frame_stamp;
+@@ -522,9 +618,12 @@
+     g_u_usealpha = glGetUniformLocation(g_shader, "uUseAlpha");
+     g_u_ignoretexa = glGetUniformLocation(g_shader, "uIgnoreTexA");
+     g_u_offset = glGetUniformLocation(g_shader, "uOffset");
+-    g_u_flipu = glGetUniformLocation(g_shader, "uFlipU");
+-    g_u_flipv = glGetUniformLocation(g_shader, "uFlipV");
+     g_u_alphatest = glGetUniformLocation(g_shader, "uAlphaTest");
++    g_u_fogctrl = glGetUniformLocation(g_shader, "uFogCtrl");
++    g_u_fogdensity = glGetUniformLocation(g_shader, "uFogDensity");
++    g_u_fogcolram = glGetUniformLocation(g_shader, "uFogColRam");
++    g_u_fogcolvert = glGetUniformLocation(g_shader, "uFogColVert");
++    g_u_fogtable = glGetUniformLocation(g_shader, "uFogTable");
+ 
+     /* Create VAO/VBO */
+     glGenVertexArrays(1, &g_vao);
+@@ -546,7 +645,7 @@
+         sizeof(PVR2RenderVertex), (void*)(5 * sizeof(float)));
+     glEnableVertexAttribArray(2);
+ 
+-    glVertexAttribPointer(3, 3, GL_FLOAT, GL_FALSE,
++    glVertexAttribPointer(3, 4, GL_FLOAT, GL_FALSE,
+         sizeof(PVR2RenderVertex), (void*)(9 * sizeof(float)));
+     glEnableVertexAttribArray(3);
+ 
+@@ -562,6 +661,22 @@
+         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+     }
++    /* Fog lookup table: 128x2 R8, rows from FOG_TABLE low/second bytes
++     * (Flycast MakeFogTexture), linear across the two rows. */
++    {
++        static const uint8_t zero[256] = {0};
++        glGenTextures(1, &g_fog_tex);
++        glActiveTexture(GL_TEXTURE1);
++        glBindTexture(GL_TEXTURE_2D, g_fog_tex);
++        glTexImage2D(GL_TEXTURE_2D, 0, GL_R8, 128, 2, 0,
++                     GL_RED, GL_UNSIGNED_BYTE, zero);
++        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
++        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
++        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
++        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
++        glActiveTexture(GL_TEXTURE0);
++        g_fog_sig = 0;
++    }
+     tex_cache_init();
+     memset(g_mat_stamp, 0, sizeof(g_mat_stamp));
+ 
+@@ -747,7 +862,7 @@
+ 
+ static GLint g_last_tex = -1, g_last_textured = -1, g_last_shade = -1;
+ static GLint g_last_usealpha = -1, g_last_ignoretexa = -1, g_last_offset = -1;
+-static GLint g_last_flipu = -1, g_last_flipv = -1;
++static GLint g_last_fogctrl = -1;
+ static GLint g_last_cull = -1, g_last_zfunc = -1, g_last_zwrite = -1;
+ static GLfloat g_last_alphatest = -2.0f;
+ 
+@@ -834,15 +949,10 @@
+             g_last_dstblend = db;
+         }
+     }
+-    GLint flipv = textured ? (GLint)((tsp >> 17) & 1) : 0;
+-    GLint flipu = textured ? (GLint)((tsp >> 18) & 1) : 0;
+-    if (flipu != g_last_flipu) {
+-        glUniform1i(g_u_flipu, flipu);
+-        g_last_flipu = flipu;
+-    }
+-    if (flipv != g_last_flipv) {
+-        glUniform1i(g_u_flipv, flipv);
+-        g_last_flipv = flipv;
++    GLint fogctrl = (GLint)((tsp >> 22) & 3);
++    if (fogctrl != g_last_fogctrl) {
++        glUniform1i(g_u_fogctrl, fogctrl);
++        g_last_fogctrl = fogctrl;
+     }
+     if (alphatest != g_last_alphatest) {
+         glUniform1f(g_u_alphatest, alphatest);
+@@ -875,12 +985,45 @@
+ 
+     g_last_tex = -1; g_last_textured = -1; g_last_shade = -1;
+     g_last_usealpha = -1; g_last_ignoretexa = -1; g_last_offset = -1;
+-    g_last_flipu = -1; g_last_flipv = -1;
++    g_last_fogctrl = -1;
+     g_last_cull = -1; g_last_zfunc = -1; g_last_zwrite = -1;
+     g_last_srcblend = -1; g_last_dstblend = -1;
+     g_last_alphatest = -2.0f;
+     glDisable(GL_CULL_FACE);
+ 
++    /* Fog state: table (0x005F8200..0x005F83FC), density, colours. */
++    {
++        uint8_t ft[256];
++        for (int i = 0; i < 128; i++) {
++            uint32_t w = dc_hw_pvr_reg(0x005F8200 + (uint32_t)i * 4);
++            ft[i] = (uint8_t)(w & 0xFF);
++            ft[i + 128] = (uint8_t)((w >> 8) & 0xFF);
++        }
++        uint64_t sig = 1469598103934665603ULL;
++        sig = hash_bytes(sig, ft, sizeof(ft));
++        if (sig != g_fog_sig) {
++            glActiveTexture(GL_TEXTURE1);
++            glBindTexture(GL_TEXTURE_2D, g_fog_tex);
++            glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
++            glTexImage2D(GL_TEXTURE_2D, 0, GL_R8, 128, 2, 0,
++                         GL_RED, GL_UNSIGNED_BYTE, ft);
++            glActiveTexture(GL_TEXTURE0);
++            g_fog_sig = sig;
++        }
++        uint32_t dw = dc_hw_pvr_reg(0x005F80B8);
++        int8_t fexp = (int8_t)(dw & 0xFF);
++        int fmant = (int)((dw >> 8) & 0xFF);
++        float density = ((float)fmant / 128.0f) * (float)pow(2.0, (double)fexp);
++        uint32_t cr = dc_hw_pvr_reg(0x005F80B0);
++        uint32_t cv = dc_hw_pvr_reg(0x005F80B4);
++        glUniform1i(g_u_fogtable, 1);
++        glUniform1f(g_u_fogdensity, density);
++        glUniform3f(g_u_fogcolram, ((cr >> 16) & 0xFF) / 255.0f,
++                    ((cr >> 8) & 0xFF) / 255.0f, (cr & 0xFF) / 255.0f);
++        glUniform3f(g_u_fogcolvert, ((cv >> 16) & 0xFF) / 255.0f,
++                    ((cv >> 8) & 0xFF) / 255.0f, (cv & 0xFF) / 255.0f);
++    }
++
+     float pt_ref = (float)(dc_hw_pvr_reg(0x005F811C) & 0xFF) / 255.0f;
+ 
+     /* Draw lists in order: opaque → punch-through → translucent */
+@@ -925,7 +1068,6 @@
+     /* Reset state */
+     glDepthMask(GL_TRUE);
+     glDisable(GL_BLEND);
+-
+     glBindVertexArray(0);
+     glUseProgram(0);
+ }
+--- a/src/platform/platform_sdl2.c
++++ b/src/platform/platform_sdl2.c
+@@ -108,9 +108,11 @@
+ 
+ #include <SDL.h>
+ #include <SDL_opengl.h>
++#include "hal/pvr2.h"
+ 
+ static SDL_Window *g_window = NULL;
+ static SDL_GLContext g_gl_context = NULL;
++static SDL_GameController *g_pad = NULL;
+ static bool g_running = true;
+ 
+ int platform_init(int width, int height, const char *title) {
+@@ -147,12 +149,18 @@
+ }
+ 
+ void platform_shutdown(void) {
++    if (g_pad) { SDL_GameControllerClose(g_pad); g_pad = NULL; }
+     if (g_gl_context) SDL_GL_DeleteContext(g_gl_context);
+     if (g_window) SDL_DestroyWindow(g_window);
+     SDL_Quit();
+     printf("[PLATFORM] SDL2 shutdown\n");
+ }
+ 
++static void pad_set_button(MapleController *ctrl, uint32_t bit, bool pressed) {
++    if (pressed) ctrl->buttons &= ~bit;
++    else ctrl->buttons |= bit;
++}
++
+ bool platform_poll_events(DCHardware *hw) {
+     SDL_Event event;
+     while (SDL_PollEvent(&event)) {
+@@ -161,6 +169,68 @@
+             g_running = false;
+             break;
+ 
++        case SDL_WINDOWEVENT:
++            if (event.window.event == SDL_WINDOWEVENT_SIZE_CHANGED) {
++                int w = event.window.data1, h = event.window.data2;
++                if (w > 0 && h > 0) pvr2_render_resize(w, h);
++            }
++            break;
++
++        case SDL_CONTROLLERDEVICEADDED:
++            if (!g_pad)
++                g_pad = SDL_GameControllerOpen(event.cdevice.which);
++            break;
++
++        case SDL_CONTROLLERDEVICEREMOVED:
++            if (g_pad) { SDL_GameControllerClose(g_pad); g_pad = NULL; }
++            break;
++
++        case SDL_CONTROLLERBUTTONDOWN:
++        case SDL_CONTROLLERBUTTONUP: {
++            MapleController *ctrl = dc_maple_get_controller(hw, 0);
++            if (!ctrl) break;
++            bool pressed = (event.type == SDL_CONTROLLERBUTTONDOWN);
++            uint32_t bit = 0;
++            switch (event.cbutton.button) {
++            case SDL_CONTROLLER_BUTTON_A: bit = CONT_A; break;
++            case SDL_CONTROLLER_BUTTON_B: bit = CONT_B; break;
++            case SDL_CONTROLLER_BUTTON_X: bit = CONT_X; break;
++            case SDL_CONTROLLER_BUTTON_Y: bit = CONT_Y; break;
++            case SDL_CONTROLLER_BUTTON_START: bit = CONT_START; break;
++            case SDL_CONTROLLER_BUTTON_DPAD_UP: bit = CONT_DPAD_UP; break;
++            case SDL_CONTROLLER_BUTTON_DPAD_DOWN: bit = CONT_DPAD_DOWN; break;
++            case SDL_CONTROLLER_BUTTON_DPAD_LEFT: bit = CONT_DPAD_LEFT; break;
++            case SDL_CONTROLLER_BUTTON_DPAD_RIGHT: bit = CONT_DPAD_RIGHT; break;
++            default: break;
++            }
++            if (bit) pad_set_button(ctrl, bit, pressed);
++            break;
++        }
++
++        case SDL_CONTROLLERAXISMOTION: {
++            MapleController *ctrl = dc_maple_get_controller(hw, 0);
++            if (!ctrl) break;
++            int v = event.caxis.value;
++            switch (event.caxis.axis) {
++            case SDL_CONTROLLER_AXIS_TRIGGERLEFT:
++                ctrl->ltrig = (uint8_t)(v < 0 ? 0 : v * 255 / 32767);
++                break;
++            case SDL_CONTROLLER_AXIS_TRIGGERRIGHT:
++                ctrl->rtrig = (uint8_t)(v < 0 ? 0 : v * 255 / 32767);
++                break;
++            case SDL_CONTROLLER_AXIS_LEFTX:
++                pad_set_button(ctrl, CONT_DPAD_LEFT, v < -16000);
++                pad_set_button(ctrl, CONT_DPAD_RIGHT, v > 16000);
++                break;
++            case SDL_CONTROLLER_AXIS_LEFTY:
++                pad_set_button(ctrl, CONT_DPAD_UP, v < -16000);
++                pad_set_button(ctrl, CONT_DPAD_DOWN, v > 16000);
++                break;
++            default: break;
++            }
++            break;
++        }
++
+         case SDL_KEYDOWN:
+         case SDL_KEYUP: {
+             MapleController *ctrl = dc_maple_get_controller(hw, 0);

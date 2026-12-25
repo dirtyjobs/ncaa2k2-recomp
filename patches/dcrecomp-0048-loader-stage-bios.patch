@@ -1,0 +1,44 @@
+--- a/src/hal/dc_bios.c
++++ b/src/hal/dc_bios.c
+@@ -420,6 +420,11 @@
+         g_gd.multi_count = 0;
+         g_gd.multi_offset = 0;
+         break;
++    case 40: { /* GET_VERSION: the loader asks the GDC for its version */
++        static const char ver[] = "GDC Version 1.10 1999-03-31 \x02";
++        if (p[0]) gd_guest_write(cpu, p[0], (const uint8_t *)ver, sizeof ver - 1);
++        break;
++    }
+     case 27: { /* SEEK */
+         uint32_t fad = p[0] & 0xFFFFFFu;
+         g_gd.multi_sector = fad;
+--- a/src/recompiler/sh4_cpu.c
++++ b/src/recompiler/sh4_cpu.c
+@@ -967,6 +967,7 @@
+ /* Memory traffic is what advances time here: every 256th access polls for
+  * interrupts, ticks the 60Hz clock and runs the sound processor. */
+ static uint32_t g_read_seq = 0;
++uint32_t sh4_intevt_value = 0; /* INTEVT/INTEVT2 for the IRQ being delivered (host-set) */
+ 
+ uint8_t sh4_read8(SH4CPU *cpu, uint32_t addr) {
+     if ((++g_read_seq & 0xFF) == 0) sh4_poll_irq(cpu);
+@@ -1026,6 +1027,9 @@
+     if (addr >= 0xFF000000) {
+         switch (addr) {
+         case 0xFF000010: return cpu->mmucr;
++        case 0xFF000024: /* INTEVT2 */
++        case 0xFF000028: /* INTEVT  */
++            return sh4_intevt_value;
+         case 0xFF000038: return cpu->qacr[0];
+         case 0xFF00003C: return cpu->qacr[1];
+         }
+--- a/include/recompiler/sh4_cpu.h
++++ b/include/recompiler/sh4_cpu.h
+@@ -180,6 +180,7 @@
+ 
+ /* True if `addr` is stubbed; fills in the value. Used by the dispatcher. */
+ bool sh4_stubbed_function(uint32_t addr, uint32_t *value);
++extern uint32_t sh4_intevt_value; /* INTEVT value returned to a guest ISR */
+ 
+ /* The sound processor has been released from reset. Published words start
+  * answering shortly afterwards - the delay is the point, see the note by the

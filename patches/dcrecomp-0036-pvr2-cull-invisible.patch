@@ -1,0 +1,76 @@
+--- a/src/hal/pvr2_render.c
++++ b/src/hal/pvr2_render.c
+@@ -959,9 +959,21 @@
+     GL_NEVER, GL_LESS, GL_EQUAL, GL_LEQUAL,
+     GL_GREATER, GL_NOTEQUAL, GL_GEQUAL, GL_ALWAYS
+ };
+-/* Hardware CullMode (after the same ^1 compensation Flycast applies for its
+- * flipped Y) -> GL face to cull. */
+-static const GLenum k_cull[4] = { GL_NONE, GL_NONE, GL_BACK, GL_FRONT };
++/* Polygon cull mapping. Hardware winding is the sign of the setup determinant
++ * in DC screen coordinates (x right, y down); CullMode 2 ("cull if negative")
++ * keeps the positive-area triangles, CullMode 3 the negative ones, CullMode 1
++ * only culls triangles smaller than FPU_CULL_VAL (drawn as no-cull here).
++ *
++ * This renderer maps DC y=0 to NDC +1 (it presents the framebuffer directly),
++ * so the sign of a triangle's area is the opposite of Flycast's raster space
++ * and the GL face enum swaps: CullMode 2 -> GL_FRONT, CullMode 3 -> GL_BACK.
++ * With Flycast's unswapped table (k_cull_mv below) the camera-facing half of
++ * every mesh is culled - e.g. the jersey-number decal quads keep only the far
++ * fold, which then loses the depth test against the jersey. */
++static const GLenum k_cull_poly[4] = { GL_NONE, GL_NONE, GL_FRONT, GL_BACK };
++/* Modifier volumes use Flycast's SetCull(ispc.CullMode) without the ^1
++ * compensation, so with our mirrored raster the unswapped table applies. */
++static const GLenum k_cull_mv[4] = { GL_NONE, GL_NONE, GL_BACK, GL_FRONT };
+ static const GLenum k_srcblend[8] = {
+     GL_ZERO, GL_ONE, GL_DST_COLOR, GL_ONE_MINUS_DST_COLOR,
+     GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_DST_ALPHA, GL_ONE_MINUS_DST_ALPHA
+@@ -981,7 +993,7 @@
+         glStencilFunc(GL_ALWAYS, shadow, 0xFF);
+         g_last_shadow = shadow;
+     }
+-    GLint cull = (GLint)k_cull[(isp >> 27) & 3];
++    GLint cull = (GLint)k_cull_poly[(isp >> 27) & 3];
+     GLint zf = k_zfunc[(isp >> 29) & 7];
+     GLint zwrite = ((isp >> 26) & 1) ? 0 : 1;
+     if (list == PVR2_LIST_PUNCHTHRU) zwrite = 1;
+@@ -1087,7 +1099,7 @@
+         const PVR2ModVolParam *p = &ps[i];
+         if (p->count <= 0) continue;
+         if (mod_base < 0) mod_base = p->first;
+-        GLint cull = (GLint)k_cull[p->cull & 3];
++        GLint cull = (GLint)k_cull_mv[p->cull & 3];
+         if (cull != last_cull) {
+             if (cull == GL_NONE) glDisable(GL_CULL_FACE);
+             else { glEnable(GL_CULL_FACE); glCullFace(cull); }
+@@ -1392,6 +1404,30 @@
+                        verts[end + 2].mat == mat_idx)
+                     end += 3;
+                 const PVR2Material *m = pvr2_ta_get_material(mat_idx);
++                /* Invisible depth-only meshes. A polygon whose shaded output
++                 * can only have alpha 0 (ShadeInstr 3 modulate-alpha with
++                 * vertex alpha 0, UseAlpha=1, SRC_ALPHA source factor) adds
++                 * nothing to colour, but hardware still writes its depth.
++                 * NCAA 2K2 submits such a mesh over the whole ground every 3D
++                 * frame (64x64 grey noise texture, vertex colour 0,0,0,0,
++                 * SRC_ALPHA/INV_SRC_ALPHA, z scaled 150/149 in front of the
++                 * field quad, 354 triangles) and when it is depth-written it
++                 * blacks out the field quad and everything behind it. The
++                 * Flycast reference frame shows the field, so treat these as
++                 * the no-ops they are meant to be. */
++                if (m && list_type == PVR2_LIST_OPAQUE && m->textured) {
++                    uint32_t tsp = m->tsp;
++                    int shade    = (int)((tsp >> 6) & 3);
++                    int usealpha = (int)((tsp >> 20) & 1);
++                    int srcinstr = (int)((tsp >> 29) & 7);
++                    if (shade == 3 && usealpha && srcinstr == 4) {
++                        int invisible = 1;
++                        for (int k = start; k < end; k++) {
++                            if (verts[k].a != 0.0f) { invisible = 0; break; }
++                        }
++                        if (invisible) { start = end; continue; }
++                    }
++                }
+                 set_material_state(m, mat_idx, list_type, alphatest);
+                 glDrawArrays(GL_TRIANGLES, start, end - start);
+                 start = end;

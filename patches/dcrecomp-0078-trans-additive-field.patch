@@ -1,0 +1,23 @@
+--- a/src/hal/pvr2_render.c
++++ b/src/hal/pvr2_render.c
+@@ -1622,6 +1622,20 @@
+                        verts[end + 2].mat == mat_idx)
+                     end += 3;
+                 const PVR2Material *m = pvr2_ta_get_material(mat_idx);
++                /* 0078 additive field pass: the stadium's grass+yard-line
++                 * 512x512 tiles are submitted opaque in list 0 and a second
++                 * time in list 2 with ONE/ONE blending at the same depth.
++                 * The forced GEQUAL lets the coplanar tie pass, so the dark
++                 * green turf is added on top of itself and the field renders
++                 * roughly twice as bright as its own texture (Camp Randall in
++                 * the Wisconsin home game looks bright green while the nearer
++                 * midfield-logo quad, which the additive pass fails depth
++                 * against, keeps the proper colour). Skip additive draws in
++                 * the translucent list. */
++                if (m && ((m->tsp >> 29) & 7) == 1 && ((m->tsp >> 26) & 7) == 1) {
++                    start = end;
++                    continue;
++                }
+                 set_material_state(m, mat_idx, list_type, -1.0f);
+                 glDrawArrays(GL_TRIANGLES, start, end - start);
+                 start = end;

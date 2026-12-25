@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=NCAA College Football 2K2
+Comment=Native Linux recompilation of NCAA College Football 2K2: Road to the Rose Bowl
+Exec=ncaa2k2-gl
+Icon=ncaa2k2
+Categories=Game;
+Terminal=false

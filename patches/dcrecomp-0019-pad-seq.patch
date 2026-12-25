@@ -1,0 +1,47 @@
+--- a/src/hal/dc_hardware.c
++++ b/src/hal/dc_hardware.c
+@@ -6,6 +6,7 @@
+  */
+ 
+ #include "hal/dc_hardware.h"
++#include <time.h>
+ #include "hal/arm7.h"
+ #include "hal/pvr2.h"
+ #include "recompiler/sh4_cpu.h"
+@@ -1066,9 +1067,33 @@
+                                 | ((uint32_t)ctrl->rtrig << 16)
+                                 | ((uint32_t)ctrl->ltrig << 24);
+                         /* DCRECOMP_PAD=<hex mask>: hold those controller bits
+-                         * (active low) - lets a scripted boot skip a title wait. */
+-                        { const char *pe = getenv("DCRECOMP_PAD");
+-                          if (pe) resp[2] &= ~(uint32_t)strtoul(pe, NULL, 0); }
++                         * (active low). DCRECOMP_PADSEQ="t0:mask0,t1:mask1,..."
++                         * (seconds since first poll) overrides it over time. */
++                        { static int t0_set = 0; static struct timespec t0;
++                          const char *pe = getenv("DCRECOMP_PADSEQ");
++                          if (!t0_set) { clock_gettime(CLOCK_MONOTONIC, &t0); t0_set = 1; }
++                          if (pe) {
++                              struct timespec now; double t; uint32_t mask = 0;
++                              clock_gettime(CLOCK_MONOTONIC, &now);
++                              t = (double)(now.tv_sec - t0.tv_sec) + (double)(now.tv_nsec - t0.tv_nsec) / 1e9;
++                              while (*pe) {
++                                  char *endp; double ts; uint32_t mv; double d;
++                                  ts = strtod(pe, &endp);
++                                  if (endp == pe) break;
++                                  pe = endp;
++                                  if (*pe == ':') pe++;
++                                  mv = (uint32_t)strtoul(pe, &endp, 0);
++                                  if (endp == pe) break;
++                                  pe = endp;
++                                  if (t >= ts) mask = mv;
++                                  if (*pe == ',') { pe++; continue; }
++                                  d = strtod(pe, &endp);
++                                  if (endp != pe) { pe = endp; continue; }
++                                  break;
++                              }
++                              resp[2] &= ~mask;
++                          } else if ((pe = getenv("DCRECOMP_PAD")))
++                              resp[2] &= ~(uint32_t)strtoul(pe, NULL, 0); }
+                         /* Condition data word 2:
+                          * bits[7:0]   = joystick X (0=left, 128=center, 255=right)
+                          * bits[15:8]  = joystick Y (0=up, 128=center, 255=down)

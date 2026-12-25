@@ -1,0 +1,10 @@
+--- a/src/platform/platform_sdl2.c
++++ b/src/platform/platform_sdl2.c
+@@ -153,6 +153,7 @@
+     SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_CORE);
+     SDL_GL_SetAttribute(SDL_GL_DOUBLEBUFFER, 1);
+     SDL_GL_SetAttribute(SDL_GL_STENCIL_SIZE, 8);   /* modifier-volume shadows use stencil */
++    SDL_GL_SetAttribute(SDL_GL_DEPTH_SIZE, 24);    /* 0076: ask for 24-bit depth; 16-bit quantises coplanar decals (endzone paint, facemask) into z ties */
+ 
+     g_window = SDL_CreateWindow(title,
+         SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,

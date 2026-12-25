@@ -1,0 +1,93 @@
+--- a/src/recompiler/sh4_cpu.c
++++ b/src/recompiler/sh4_cpu.c
+@@ -225,6 +225,47 @@
+ static DCHardware *g_hardware = NULL;
+ static SH4CPU *g_cpu_ref = NULL;
+ 
++/* ---- value trap (dc-ncaa2k2) -------------------------------------------
++ * DCRECOMP_VTRAP=0xVAL prints every 32-bit store of that value (optionally
++ * only into [DCRECOMP_VTRAPADDR, +DCRECOMP_VTRAPLEN)) with guest pc/pr/r15
++ * and the native chain. Catches where a sentinel (e.g. the 0x7F800001 FP
++ * NaN fill) is written to a stack slot. */
++static uint32_t g_vtrap_val = 0, g_vtrap_lo = 0, g_vtrap_hi = 0;
++static unsigned long g_vtrap_max = 300;
++static int g_vtrap_init = 0;
++static unsigned long g_vtrap_hits = 0;
++static void vtrap_check(uint32_t phys, uint32_t val)
++{
++    if (!g_vtrap_init) {
++        const char *e = getenv("DCRECOMP_VTRAP");
++        if (e) {
++            g_vtrap_val = (uint32_t)strtoul(e, NULL, 0);
++            { const char *l = getenv("DCRECOMP_VTRAPADDR");
++              if (l) { g_vtrap_lo = (uint32_t)strtoul(l, NULL, 0);
++                       const char *lh = getenv("DCRECOMP_VTRAPLEN");
++                       g_vtrap_hi = g_vtrap_lo + (lh ? (uint32_t)strtoul(lh, NULL, 0) : 4u); } }
++        }
++        { const char *m = getenv("DCRECOMP_VTRAPMAX");
++          if (m) g_vtrap_max = strtoul(m, NULL, 0); }
++        g_vtrap_init = 1;
++    }
++    if (!g_vtrap_val || val != g_vtrap_val) return;
++    if (g_vtrap_lo && ((phys & 0x1FFFFFFFu) < (g_vtrap_lo & 0x1FFFFFFFu) ||
++                       (phys & 0x1FFFFFFFu) >= (g_vtrap_hi & 0x1FFFFFFFu))) return;
++    g_vtrap_hits++;
++    if (g_vtrap_hits > g_vtrap_max) return;
++    printf("[VTRAP] #%lu phys=0x%08X val=0x%08X pc=0x%08X pr=0x%08X r15=0x%08X sr=0x%08X\n",
++           g_vtrap_hits, phys, val,
++           g_cpu_ref ? g_cpu_ref->pc : 0, g_cpu_ref ? g_cpu_ref->pr : 0,
++           g_cpu_ref ? g_cpu_ref->r[15] : 0, g_cpu_ref ? g_cpu_ref->sr : 0);
++#ifndef _WIN32
++    { void *fr[16]; int k = backtrace(fr, 16), i;
++      printf("[VTRAP]   chain:"); for (i = 1; i < k && i < 14; i++) printf(" %p", fr[i]); printf("\n"); }
++#endif
++    fflush(stdout);
++}
++
++
+ /* TMU time base: set when TCNTn is written */
+ static uint64_t tmu_write_time_ms[3] = {0, 0, 0};
+ 
+@@ -264,6 +305,11 @@
+ static int g_irq_keep_regs = 0;
+ void sh4_irq_keep_registers(void) { g_irq_keep_regs = 1; }
+ 
++/* A non-local return (longjmp to a saved context) can leave the IRQ shim's
++ * C frames without passing through its epilogue; the harness calls this
++ * from its trampoline so later interrupts are not refused as reentrant. */
++void sh4_irq_abort(void) { g_in_irq = false; g_irq_keep_regs = 0; }
++
+ void sh4_set_irq_handler(void (*handler)(SH4CPU *cpu)) {
+     g_irq_handler = handler;
+     printf("[IRQ] handler %s\n", handler ? "registered" : "cleared");
+@@ -601,7 +647,13 @@
+     sh4_fmov_store(cpu, m, cpu->r[n]);
+ }
+ 
+-/* 0016: double-precision (FPSCR.PR=1) arithmetic and conversion. */
++/* ---- double-precision (FPSCR.PR=1) arithmetic ---------------------------
++ * The single-precision translations inlined `fr[n] += fr[m]` in generated C,
++ * which ignores PR entirely. A game library routine (the 64-bit divide helper
++ * behind the engine timer) switches to double precision, loads the two halves
++ * of 2^31 with FMOV.S (FRn = upper word, FRn+1 = lower), then uses FLOAT,
++ * FADD, FDIV, FTRC. With PR ignored the quotient estimate came out 1 instead
++ * of 0 and the timer wait spun forever (frames stuck at 1). */
+ static void sh4_dr_get_bytes(SH4CPU *cpu, int n, uint32_t *hi, uint32_t *lo) {
+     n &= 0xE;
+     memcpy(hi, &cpu->fr[n], 4);
+@@ -625,6 +677,7 @@
+     memcpy(&u, &d, 8);
+     sh4_dr_set_bytes(cpu, n, (uint32_t)(u >> 32), (uint32_t)u);
+ }
++
+ void sh4_fadd(SH4CPU *cpu, int n, int m) {
+     if (sh4_get_pr(cpu)) sh4_dr_set(cpu, n, sh4_dr_get(cpu, n) + sh4_dr_get(cpu, m));
+     else cpu->fr[n] += cpu->fr[m];
+@@ -1284,6 +1337,7 @@
+     /* Normal address translation */
+     uint32_t phys = translate_addr(addr);
+     wtrap_check(phys, val, 4);
++    vtrap_check(phys, val);
+ 
+     if (phys >= DC_RAM_BASE && phys < DC_RAM_BASE + cpu->ram_size) {
+         /* Protect allocator vtable data (4 function pointers at 0x0C1733A4-0x0C1733B0)

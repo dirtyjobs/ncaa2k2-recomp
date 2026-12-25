@@ -1,0 +1,15 @@
+--- a/tools/static_recompile.py
++++ b/tools/static_recompile.py
+@@ -841,6 +841,12 @@
+             return f"cpu->ssr = sh4_read32(cpu, cpu->r[{n}]); cpu->r[{n}] += 4;", False, None, False
+         if (opcode & 0xF0FF) == 0x4047:  # LDC.L @Rm+, SPC
+             return f"cpu->spc = sh4_read32(cpu, cpu->r[{n}]); cpu->r[{n}] += 4;", False, None, False
++        # LDC Rm, SSR (0x4n3E) / LDC Rm, SPC (0x4n4E): used by the SysQ syscall
++        # stubs and the wake trampoline to set up/restore an rte frame.
++        if (opcode & 0xF0FF) == 0x403E:  # LDC Rm, SSR
++            return f"cpu->ssr = cpu->r[{n}];", False, None, False
++        if (opcode & 0xF0FF) == 0x404E:  # LDC Rm, SPC
++            return f"cpu->spc = cpu->r[{n}];", False, None, False
+ 
+         # ---- 0022 bank registers (R0_BANK..R7_BANK); bit 7 set selects
+         # the bank form, mmm (bits 6-4) is the bank number ----

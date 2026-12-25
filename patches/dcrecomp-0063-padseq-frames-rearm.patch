@@ -1,0 +1,25 @@
+diff --git a/src/hal/dc_hardware.c b/src/hal/dc_hardware.c
+--- a/src/hal/dc_hardware.c
++++ b/src/hal/dc_hardware.c
+@@ -2129,8 +2129,10 @@
+                            * after dc_hw_padseq_restart() (the loader-mode hand-off
+                            * calls it so input timing starts with the game, not with
+                            * the boot loader). */
+-                          if (!t0_set || g_padseq_rearm) {
+-                              clock_gettime(CLOCK_MONOTONIC, &t0); t0_set = 1; g_padseq_rearm = 0;
++                          int _pq_rearm = g_padseq_rearm;
++                          g_padseq_rearm = 0;
++                          if (!t0_set || _pq_rearm) {
++                              clock_gettime(CLOCK_MONOTONIC, &t0); t0_set = 1;
+                           }
+                           if (pe) {
+                               struct timespec now; double t; uint32_t mask = 0;
+@@ -2141,7 +2143,7 @@
+                               static int fr_mode = -1; static uint64_t fr0 = 0; static int fr0_set = 0;
+                               if (fr_mode < 0) fr_mode = getenv("DCRECOMP_PADSEQ_FRAMES") ? 1 : 0;
+                               if (fr_mode) {
+-                                  if (!fr0_set || g_padseq_rearm) { fr0 = (uint64_t)hw->frame_count; fr0_set = 1; g_padseq_rearm = 0; }
++                                  if (!fr0_set || _pq_rearm) { fr0 = (uint64_t)hw->frame_count; fr0_set = 1; }
+                                   t = (double)((uint64_t)hw->frame_count - fr0) / 60.0;
+                               } else {
+                                   clock_gettime(CLOCK_MONOTONIC, &now);
