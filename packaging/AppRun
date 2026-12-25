@@ -7,6 +7,9 @@ export DCRECOMP_BOOT_LOADER=1
 export DCRECOMP_WINDOW=1
 export DCRECOMP_KEEP_SAMPLER=1
 export DCRECOMP_TA_ASYNC=1
+# The port's SDL build uses the X11 video path; force it when running under a
+# Wayland desktop that also provides XWayland (override by setting the var).
+export SDL_VIDEODRIVER="${SDL_VIDEODRIVER:-x11}"
 
 WORK="${XDG_DATA_HOME:-$HOME/.local/share}/ncaa2k2"
 mkdir -p "$WORK/disc"
