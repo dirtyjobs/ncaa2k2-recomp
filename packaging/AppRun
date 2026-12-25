@@ -14,65 +14,138 @@ export SDL_VIDEODRIVER="${SDL_VIDEODRIVER:-x11}"
 WORK="${XDG_DATA_HOME:-$HOME/.local/share}/ncaa2k2"
 mkdir -p "$WORK/disc"
 
+show_error() {
+    msg="$1"
+    if [ -n "${DISPLAY:-}" ] && command -v zenity >/dev/null 2>&1; then
+        zenity --error --no-wrap --title="NCAA College Football 2K2" --text="$msg" 2>/dev/null
+    elif [ -n "${DISPLAY:-}" ] && command -v kdialog >/dev/null 2>&1; then
+        kdialog --title "NCAA College Football 2K2" --error "$msg" 2>/dev/null
+    elif [ -n "${DISPLAY:-}" ] && command -v notify-send >/dev/null 2>&1; then
+        notify-send "NCAA College Football 2K2" "$msg"
+    elif [ -n "${DISPLAY:-}" ] && command -v xmessage >/dev/null 2>&1; then
+        xmessage -center "$msg" 2>/dev/null
+    else
+        printf '%s\n' "$msg" >&2
+    fi
+}
+
+# Accept a folder (or a .gdi file, or a parent folder around the dump) and
+# print the directory that actually holds the GDI tracks.
+resolve_disc_dir() {
+    p="$1"
+    [ -n "$p" ] || return 1
+    if [ -f "$p" ]; then
+        case "$p" in
+            *.gdi|*.GDI) dirname "$(readlink -f "$p")"; return 0 ;;
+            *) return 1 ;;
+        esac
+    fi
+    [ -d "$p" ] || return 1
+    p="$(readlink -f "$p")"
+    if ls "$p"/*.gdi >/dev/null 2>&1 || [ -f "$p/track03.bin" ] || [ -f "$p/track01.bin" ]; then
+        printf '%s\n' "$p"
+        return 0
+    fi
+    gdi="$(find "$p" -maxdepth 3 -type f -iname '*.gdi' -print 2>/dev/null | head -n 1)"
+    if [ -n "$gdi" ]; then dirname "$gdi"; return 0; fi
+    trk="$(find "$p" -maxdepth 3 -type f \( -name 'track03.bin' -o -name 'track01.bin' \) -print 2>/dev/null | head -n 1)"
+    if [ -n "$trk" ]; then dirname "$trk"; return 0; fi
+    return 1
+}
+
+pick_disc_gui() {
+    if command -v zenity >/dev/null 2>&1; then
+        zenity --file-selection --directory 2>/dev/null \
+            --title="Select the folder with your NCAA 2K2 GDI tracks"
+        return $?
+    elif command -v kdialog >/dev/null 2>&1; then
+        kdialog --getexistingdirectory "$HOME" 2>/dev/null \
+            --title "Select the folder with your NCAA 2K2 GDI tracks"
+        return $?
+    fi
+    return 1
+}
+
 DISC_ARG="$1"
 if [ -n "$DISC_ARG" ]; then
     shift
 fi
+
+# Remembered path from an earlier run.
 if [ -z "$DISC_ARG" ] && [ -f "$WORK/disc_dir" ]; then
-    DISC_ARG="$(cat "$WORK/disc_dir")"
-fi
-# Guard against an older launcher saving the internal working disc/ folder as
-# the disc path: without the GDI tracks there it cannot read the game data.
-if [ -n "$DISC_ARG" ] && [ "$DISC_ARG" = "$WORK/disc" ] && \
-   [ ! -f "$WORK/disc/track03.bin" ] && [ ! -f "$WORK/disc/track01.bin" ]; then
-    DISC_ARG=""
+    SAVED="$(cat "$WORK/disc_dir" 2>/dev/null)"
+    # Ignore the old-launcher bug where the internal working disc/ folder was
+    # saved as the disc path (it does not contain the GDI tracks).
+    if [ -n "$SAVED" ] && [ "$SAVED" != "$WORK/disc" ]; then
+        DISC_ARG="$SAVED"
+    fi
 fi
 if [ -z "$DISC_ARG" ]; then
     if [ -f "$WORK/disc/track03.bin" ] || [ -f "$WORK/disc/track01.bin" ]; then
         DISC_ARG="$WORK/disc"
     fi
 fi
-if [ -z "$DISC_ARG" ]; then
-    # GUI launch: ask for the folder if a desktop dialog tool is available.
-    if [ -n "${DISPLAY:-}" ] && command -v zenity >/dev/null 2>&1; then
-        DISC_ARG="$(zenity --file-selection --directory \
-            --title="Select the folder with your NCAA 2K2 GDI tracks")" || exit 2
-    elif [ -n "${DISPLAY:-}" ] && command -v kdialog >/dev/null 2>&1; then
-        DISC_ARG="$(kdialog --getexistingdirectory "$HOME" \
-            --title "Select the folder with your NCAA 2K2 GDI tracks")" || exit 2
+
+DISC_DIR=""
+if [ -n "$DISC_ARG" ]; then
+    if DISC_DIR="$(resolve_disc_dir "$DISC_ARG")"; then
+        :
+    else
+        if [ -f "$WORK/disc_dir" ] && [ "$DISC_ARG" = "$(cat "$WORK/disc_dir" 2>/dev/null)" ]; then
+            show_error "Your saved disc folder is missing or has no GDI files:\n$DISC_ARG\n\nPlease choose the folder again."
+        fi
+        DISC_ARG=""
     fi
 fi
-if [ -z "$DISC_ARG" ]; then
-    cat >&2 <<'EOF'
-NCAA College Football 2K2 recompilation needs your own copy of the game.
+
+# First run / unusable saved path: ask with a native folder picker and validate
+# the selection (retry up to 3 times).
+attempts=0
+while [ -z "$DISC_DIR" ] && [ -n "${DISPLAY:-}" ] && [ "$attempts" -lt 3 ]; do
+    attempts=$((attempts + 1))
+    if command -v zenity >/dev/null 2>&1 || command -v kdialog >/dev/null 2>&1; then
+        chosen="$(pick_disc_gui)" || exit 2
+        [ -n "$chosen" ] || exit 2
+        if DISC_DIR="$(resolve_disc_dir "$chosen")"; then
+            DISC_ARG="$chosen"
+            break
+        else
+            show_error "That folder does not contain an NCAA 2K2 GDI dump.\n\nPick the folder with track01.bin, track03.bin, track05.bin and the .gdi file."
+        fi
+    else
+        break
+    fi
+done
+
+if [ -z "$DISC_DIR" ]; then
+    msg="NCAA College Football 2K2 recompilation needs your own copy of the game.
 
 Usage:
   NCAA2K2Recomp-linux-x86_64-*.AppImage /path/to/gdi-folder
 
 Point it at the folder holding your GDI tracks (track01.bin, track03.bin,
 track05.bin and the .gdi), or at the .gdi file itself. The path is remembered
-for next time. No game files are included in this AppImage.
-EOF
+for next time. No game files are included in this AppImage."
+    if [ -n "${DISPLAY:-}" ]; then
+        show_error "$msg"
+    else
+        printf '%s\n' "$msg" >&2
+    fi
     exit 2
 fi
 
-case "$DISC_ARG" in
-    *.gdi|*.GDI) DISC_DIR="$(dirname "$(readlink -f "$DISC_ARG")")" ;;
-    *)           DISC_DIR="$(readlink -f "$DISC_ARG")" ;;
-esac
-if [ ! -d "$DISC_DIR" ]; then
-    echo "error: $DISC_ARG is not a directory or .gdi file" >&2
-    exit 2
-fi
 printf '%s\n' "$DISC_DIR" > "$WORK/disc_dir"
 export DCRECOMP_GDI_DIR="$DISC_DIR"
 
 BOOT="$WORK/disc/1ST_READ.BIN"
 if [ ! -f "$BOOT" ]; then
     if command -v python3 >/dev/null 2>&1; then
-        python3 "$HERE/usr/libexec/ncaa2k2/extract_1st_read.py" "$DISC_DIR" "$BOOT" || exit 1
+        if ! python3 "$HERE/usr/libexec/ncaa2k2/extract_1st_read.py" "$DISC_DIR" "$BOOT"; then
+            show_error "Could not extract 1ST_READ.BIN from:\n$DISC_DIR\n\nMake sure the GDI tracks (track03.bin, track05.bin) are present."
+            exit 1
+        fi
     else
-        echo "error: python3 is needed once to extract 1ST_READ.BIN from your GDI dump" >&2
+        show_error "python3 is needed once to extract 1ST_READ.BIN from your GDI dump."
         exit 1
     fi
 fi

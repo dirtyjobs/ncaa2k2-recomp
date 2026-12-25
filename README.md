@@ -15,7 +15,7 @@ BIOS in the loop.
 
 ## Status
 
-**Playable end to end (v0.1.2).** The port boots through the Dreamcast loader, plays the intro
+**Playable end to end (v0.1.3).** The port boots through the Dreamcast loader, plays the intro
 movie, reaches the main menu, team select, coin toss and play calling, and runs full games with
 the 3D field, players, HUD, commentary, PA and stadium audio, controller/keyboard input and VMU
 saving. Testing on this release covered repeated multi-hour games on two machines; the original
@@ -41,12 +41,14 @@ All screenshots are captured from the native port at 640x480.
 Grab the AppImage from the [Releases](../../releases) page:
 
 ```sh
-chmod +x NCAA2K2Recomp-linux-x86_64-v0.1.2.AppImage
-./NCAA2K2Recomp-linux-x86_64-v0.1.2.AppImage /path/to/your/gdi-folder
+chmod +x NCAA2K2Recomp-linux-x86_64-v0.1.3.AppImage
+./NCAA2K2Recomp-linux-x86_64-v0.1.3.AppImage /path/to/your/gdi-folder
 ```
 
 Point it at the folder that contains your own GDI dump (`track01.bin`, `track03.bin`,
-`track05.bin` and the `.gdi`), or at the `.gdi` file itself. On first launch the launcher:
+`track05.bin` and the `.gdi`), or at the `.gdi` file itself. Launching the AppImage from the
+desktop with no arguments opens a native folder picker on first run and validates the
+selection. On first launch the launcher:
 
 1. remembers the disc folder for next time,
 2. extracts `1ST_READ.BIN` from your own GDI data track into `~/.local/share/ncaa2k2/disc/`
