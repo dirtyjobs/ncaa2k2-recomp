@@ -1,0 +1,25 @@
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -39,6 +39,22 @@
+ # ========== Find OpenGL + GLEW ==========
+ find_package(OpenGL QUIET)
+ find_package(GLEW QUIET CONFIG)
++if(NOT GLEW_FOUND)
++    # Debian/Ubuntu's libglew-dev ships no GLEWConfig.cmake; try CMake's
++    # FindGLEW module, then fall back to a plain header/library search.
++    find_package(GLEW QUIET)
++endif()
++if(NOT GLEW_FOUND)
++    find_path(GLEW_INCLUDE_DIR GL/glew.h)
++    find_library(GLEW_LIBRARY NAMES GLEW glew32)
++    if(GLEW_INCLUDE_DIR AND GLEW_LIBRARY AND NOT TARGET GLEW::GLEW)
++        add_library(GLEW::GLEW UNKNOWN IMPORTED)
++        set_target_properties(GLEW::GLEW PROPERTIES
++            IMPORTED_LOCATION "${GLEW_LIBRARY}"
++            INTERFACE_INCLUDE_DIRECTORIES "${GLEW_INCLUDE_DIR}")
++        set(GLEW_FOUND TRUE)
++    endif()
++endif()
+ if(OPENGL_FOUND AND GLEW_FOUND)
+     message(STATUS "OpenGL + GLEW found")
+     add_compile_definitions(HAS_OPENGL)
