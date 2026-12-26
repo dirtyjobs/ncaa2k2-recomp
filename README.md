@@ -34,7 +34,7 @@ All screenshots are captured from the native port at 640x480.
 |---|---|
 | ![Title screen](assets/shot-title.png) **Title screen** | ![Main menu](assets/shot-menu.png) **Main menu** |
 | ![Coin toss](assets/shot-coin-toss.png) **Coin toss** | ![Play calling](assets/shot-play-call.png) **Play calling** |
-| ![Field goal](assets/shot-field-goal.png) **Field goal attempt** | ![Gameplay](assets/shot-gameplay.png) **Gameplay** |
+| ![Kick-off](assets/shot-kickoff.png) **Kick-off** | ![Gameplay](assets/shot-gameplay.png) **Gameplay** |
 
 ## Download and play
 
